@@ -17,9 +17,13 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    api::dto::export::{ExportEdge, ExportNode, ExportStats, GraphExport, NdjsonLine},
+    api::{dto::export::{ExportEdge, ExportNode, ExportStats, GraphExport, NdjsonLine}, ApiError},
     app_state::AppState,
+    vector::hnsw::normalise,
 };
+
+/// Max texts per embed HTTP request — mirrors `ingest.rs::EMBED_CHUNK`.
+const EMBED_CHUNK: usize = 256;
 
 // ── query params / body ───────────────────────────────────────────────────────
 
@@ -306,7 +310,7 @@ pub struct ImportResult {
 pub async fn handle_import_json(
     State(s): State<AppState>,
     Json(payload): Json<GraphExport>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ApiError> {
     apply_import(s, payload).await
 }
 
@@ -408,12 +412,17 @@ fn parse_ndjson(text: &str) -> Result<GraphExport, String> {
 }
 
 /// Apply a parsed `GraphExport` to the live delta store.
-async fn apply_import(s: AppState, payload: GraphExport) -> impl IntoResponse {
+///
+/// Embeds text nodes via `/embed/text` (batched) and image nodes via
+/// `/embed/image` (one call each), mirroring `/ingest/json`. A zero-length
+/// vector here would later crash `VectorStore::write` with a dimension
+/// mismatch during merge — see CHANGELOG for the incident this fixed.
+async fn apply_import(s: AppState, payload: GraphExport) -> Result<impl IntoResponse, ApiError> {
     use crate::graph::csr::{EdgeInfo, NodeInfo};
 
-    let mut nodes_added = 0usize;
-    let mut edges_added = 0usize;
-    let mut skipped_edges = 0usize;
+    if !s.plugin.check_ready().await {
+        return Err(ApiError::ServiceUnavailable("plugin not available".into()));
+    }
 
     // We must resolve node names → IDs when adding edges.
     // Collect existing names from CSR + any names we just inserted.
@@ -426,12 +435,60 @@ async fn apply_import(s: AppState, payload: GraphExport) -> impl IntoResponse {
             .collect()
     };
 
-    // Add nodes
-    for n in payload.nodes {
-        if name_to_id.contains_key(&n.name) {
-            // Node already exists — skip silently
-            continue;
+    // Skip nodes that already exist (by name) before spending embed calls on them.
+    let new_nodes: Vec<ExportNode> = payload.nodes.into_iter()
+        .filter(|n| !name_to_id.contains_key(&n.name))
+        .collect();
+
+    // Split into text-embeddable and image-embeddable groups, same as /ingest/json.
+    let mut node_embed_texts:   Vec<String> = Vec::new();
+    let mut text_node_indices:  Vec<usize>  = Vec::new();
+    let mut image_node_indices: Vec<usize>  = Vec::new();
+
+    for (i, n) in new_nodes.iter().enumerate() {
+        if n.image_url.is_some() {
+            image_node_indices.push(i);
+        } else {
+            node_embed_texts.push(
+                n.embed_context.as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| if n.full_context.is_empty() { None } else { Some(n.full_context.as_str()) })
+                    .unwrap_or(&n.name)
+                    .to_string()
+            );
+            text_node_indices.push(i);
         }
+    }
+
+    let text_vecs = if node_embed_texts.is_empty() {
+        vec![]
+    } else {
+        s.plugin.embed_chunked(node_embed_texts, EMBED_CHUNK).await
+            .map_err(|e| ApiError::plugin("embed", e))?
+    };
+
+    // Images aren't batchable cheaply — one request each, same as /ingest/json.
+    let mut image_vecs: Vec<Vec<f32>> = Vec::with_capacity(image_node_indices.len());
+    for &ni in &image_node_indices {
+        let url = new_nodes[ni].image_url.as_deref().unwrap_or("");
+        let v = s.plugin.embed_image(url).await
+            .map_err(|e| ApiError::plugin("embed_image", e))?;
+        image_vecs.push(v);
+    }
+
+    // Merge back into a single ordered vec indexed by new_nodes position.
+    let mut node_vecs: Vec<Vec<f32>> = vec![vec![]; new_nodes.len()];
+    for (slot, &ni) in text_node_indices.iter().enumerate() {
+        node_vecs[ni] = text_vecs.get(slot).cloned().unwrap_or_default();
+    }
+    for (slot, &ni) in image_node_indices.iter().enumerate() {
+        node_vecs[ni] = image_vecs.get(slot).cloned().unwrap_or_default();
+    }
+
+    // Add nodes to delta with real embeddings.
+    let mut nodes_added = 0usize;
+    for (n, mut vec) in new_nodes.into_iter().zip(node_vecs) {
+        let _ = normalise(&mut vec);
         let id = match s.delta.alloc_node_id() {
             Ok(id) => id,
             Err(e) => {
@@ -450,37 +507,58 @@ async fn apply_import(s: AppState, payload: GraphExport) -> impl IntoResponse {
             embed_context: n.embed_context,
             image_url: n.image_url,
         };
-        s.delta.add_node(info, vec![]);
+        s.delta.add_node(info, vec);
         name_to_id.insert(n.name, id);
         nodes_added += 1;
     }
 
-    // Add edges
-    for e in payload.edges {
-        let from_id = match name_to_id.get(&e.from) {
-            Some(&id) => id,
-            None => { skipped_edges += 1; continue; }
-        };
-        let to_id = match name_to_id.get(&e.to) {
-            Some(&id) => id,
-            None => { skipped_edges += 1; continue; }
-        };
+    // Resolve edge endpoints; skip (don't embed) edges we can't resolve.
+    let mut skipped_edges = 0usize;
+    let resolvable_edges: Vec<ExportEdge> = payload.edges.into_iter()
+        .filter(|e| {
+            let ok = name_to_id.contains_key(&e.from) && name_to_id.contains_key(&e.to);
+            if !ok { skipped_edges += 1; }
+            ok
+        })
+        .collect();
+
+    let edge_embed_texts: Vec<String> = resolvable_edges.iter()
+        .map(|e| {
+            e.embed_context.as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| if e.full_context.is_empty() { None } else { Some(e.full_context.as_str()) })
+                .unwrap_or(&e.edge_type)
+                .to_string()
+        })
+        .collect();
+
+    let edge_vecs = if edge_embed_texts.is_empty() {
+        vec![]
+    } else {
+        s.plugin.embed_chunked(edge_embed_texts, EMBED_CHUNK).await
+            .map_err(|e| ApiError::plugin("embed relations", e))?
+    };
+
+    // Add edges to delta with real embeddings.
+    let mut edges_added = 0usize;
+    for (e, mut vec) in resolvable_edges.into_iter().zip(edge_vecs) {
+        let _ = normalise(&mut vec);
         let info = EdgeInfo {
-            from: from_id,
-            to: to_id,
+            from: name_to_id[&e.from],
+            to: name_to_id[&e.to],
             edge_type: e.edge_type,
             weight: e.weight,
             full_context: e.full_context,
             embed_context: e.embed_context,
             edge_id: 0,
         };
-        s.delta.add_edge(info, vec![]);
+        s.delta.add_edge(info, vec);
         edges_added += 1;
     }
 
     s.metrics.delta_size.set(s.delta.size() as u64);
 
-    (
+    Ok((
         StatusCode::OK,
         Json(ImportResult {
             nodes_added,
@@ -488,6 +566,5 @@ async fn apply_import(s: AppState, payload: GraphExport) -> impl IntoResponse {
             skipped_edges,
             delta_size: s.delta.size(),
         }),
-    )
-        .into_response()
+    ))
 }

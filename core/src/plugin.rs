@@ -178,13 +178,19 @@ fn env_duration(var: &str, default_secs: u64) -> Duration {
 }
 
 fn build_context(context: &[NodeInfo]) -> Vec<ContextNode> {
-    context.iter().map(|n| ContextNode {
-        id:           n.id,
-        name:         n.name.clone(),
-        node_type:    n.node_type.clone(),
-        props:        n.props.clone(),
-        full_context: n.full_context.clone(),
-        score:        n.weight,
+    context.iter().map(|n| {
+        if !n.weight.is_finite() {
+            tracing::warn!("non-finite score for node '{}' (id={}, bits={:08x}) — clamping to 0.0",
+                n.name, n.id, n.weight.to_bits());
+        }
+        ContextNode {
+            id:           n.id,
+            name:         n.name.clone(),
+            node_type:    n.node_type.clone(),
+            props:        if n.props.is_null() { serde_json::json!({}) } else { n.props.clone() },
+            full_context: n.full_context.clone(),
+            score:        if n.weight.is_finite() { n.weight } else { 0.0 },
+        }
     }).collect()
 }
 
@@ -336,7 +342,7 @@ impl PluginClient {
         if let Some(sock) = socket {
             return unix_post(sock, path, body, token, timeout).await;
         }
-        let resp: R = self
+        let response = self
             .client
             .post(format!("{base_url}{path}"))
             .header("content-type", "application/json")
@@ -344,10 +350,16 @@ impl PluginClient {
             .timeout(timeout)
             .json(body)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            tracing::error!("plugin {path} returned {status}: {body_text}");
+            anyhow::bail!("HTTP status client error ({status}) for url ({base_url}{path})");
+        }
+
+        let resp: R = response.json().await?;
         Ok(resp)
     }
 

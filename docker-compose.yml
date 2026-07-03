@@ -1,13 +1,12 @@
-version: "3.9"
-
 # ══════════════════════════════════════════════════════════════════════════════
-# Two deployment modes — choose one:
+# HTTP mode — three containers: text plugin, image plugin, engine.
 #
-#   HTTP mode (default, two containers):
-#     docker compose up
+#   docker compose up --build
 #
-#   Full mode (one container, unix socket):
-#     docker compose --profile full up
+# For single-container "full" mode (engine + text plugin over unix socket,
+# no image plugin), see docker-compose.full.yml instead:
+#
+#   docker compose -f docker-compose.full.yml up --build
 #
 # All secrets/config come from .env (copy .env.example → .env and edit).
 # ══════════════════════════════════════════════════════════════════════════════
@@ -26,20 +25,45 @@ services:
     environment:
       EMBED_MODEL:        ${EMBED_MODEL:-all-MiniLM-L6-v2}
       EMBED_BATCH_SIZE:   ${EMBED_BATCH_SIZE:-32}
-      LLM_PROVIDER:       ${LLM_PROVIDER:-gemini}
-      EXTRACT_MODEL:      ${EXTRACT_MODEL:-gemini-2.5-flash-lite}
-      GENERATE_MODEL:     ${GENERATE_MODEL:-gemini-2.5-flash-lite}
-      GEMINI_API_KEY:     ${GEMINI_API_KEY:-}
+      EXTRACT_MODEL:      ${EXTRACT_MODEL:-gpt-4o-mini}
+      GENERATE_MODEL:     ${GENERATE_MODEL:-gpt-4o-mini}
       OPENAI_API_KEY:     ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY:  ${ANTHROPIC_API_KEY:-}
+      OPENAI_BASE_URL:    ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       PLUGIN_AUTH_TOKEN:  ${PLUGIN_AUTH_TOKEN:-}
       LLM_MAX_CONCURRENCY: ${LLM_MAX_CONCURRENCY:-8}
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
       interval: 10s
       timeout: 5s
       retries: 10
-    profiles: ["", "http"]
+
+  # ── HTTP mode: Image plugin (store + embed, caption or CLIP backend) ──────────
+  image:
+    build:
+      context: ./plugins/image
+      dockerfile: Dockerfile
+      args:
+        EMBED_MODEL: ${EMBED_MODEL:-all-MiniLM-L6-v2}
+    ports:
+      - "${IMAGE_PLUGIN_PORT:-8002}:8002"
+    environment:
+      IMAGE_EMBED_BACKEND: ${IMAGE_EMBED_BACKEND:-caption}
+      EMBED_MODEL:         ${EMBED_MODEL:-all-MiniLM-L6-v2}
+      EMBED_BACKEND:       ${EMBED_BACKEND:-torch}
+      IMAGE_CAPTION_MODEL: ${IMAGE_CAPTION_MODEL:-}
+      OPENAI_API_KEY:      ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL:     ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      GENERATE_MODEL:      ${GENERATE_MODEL:-gpt-4o-mini}
+      IMAGE_LOCAL_DIR:     /data/images
+      IMAGE_SERVE_BASE_URL: http://localhost:${IMAGE_PLUGIN_PORT:-8002}
+      PLUGIN_AUTH_TOKEN:   ${PLUGIN_AUTH_TOKEN:-}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   # ── HTTP mode: Rust engine ────────────────────────────────────────────────────
   engine:
@@ -53,55 +77,23 @@ services:
       BIND_ADDR:               0.0.0.0:8000
       DATA_DIR:                /data
       PLUGIN_URL:              http://plugins:8001
+      PLUGIN_EMBED_IMAGE_URL:  http://image:8002
+      PLUGIN_IMAGE_STORE_URL:  http://image:8002
+      IMAGE_AUTO_STORE:        ${IMAGE_AUTO_STORE:-false}
       RUST_LOG:                ${RUST_LOG:-info}
-      API_KEYS:                ${API_KEYS:-}
+      MASTER_KEY:              ${MASTER_KEY:-}
       RATE_LIMIT_PER_MINUTE:   ${RATE_LIMIT_PER_MINUTE:-60}
       RATE_LIMIT_BURST:        ${RATE_LIMIT_BURST:-20}
       DELTA_MERGE_THRESHOLD:   ${DELTA_MERGE_THRESHOLD:-500}
       EMBED_CACHE_SIZE:        ${EMBED_CACHE_SIZE:-50000}
       QUERY_CACHE_SIZE:        ${QUERY_CACHE_SIZE:-10000}
       QUERY_CACHE_TTL_SECS:    ${QUERY_CACHE_TTL_SECS:-300}
+      CONTEXT_MIN_SCORE:       ${CONTEXT_MIN_SCORE:-0.3}
       INSTANCE_ID:             ${INSTANCE_ID:-0}
     volumes:
       - ./data:/data
     depends_on:
       plugins:
         condition: service_healthy
-    profiles: ["", "http"]
-
-  # ── Full mode: engine + plugin in one container (unix socket) ─────────────────
-  engine-full:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: full
-      args:
-        EMBED_MODEL: ${EMBED_MODEL:-all-MiniLM-L6-v2}
-    ports:
-      - "${BIND_PORT:-8000}:8000"
-    environment:
-      BIND_ADDR:               0.0.0.0:8000
-      DATA_DIR:                /data
-      PLUGIN_SOCKET:           /tmp/ai-graph-plugin.sock
-      RUST_LOG:                ${RUST_LOG:-info}
-      # Plugin / LLM
-      EMBED_MODEL:             ${EMBED_MODEL:-all-MiniLM-L6-v2}
-      EMBED_BATCH_SIZE:        ${EMBED_BATCH_SIZE:-32}
-      LLM_PROVIDER:            ${LLM_PROVIDER:-gemini}
-      EXTRACT_MODEL:           ${EXTRACT_MODEL:-gemini-2.5-flash-lite}
-      GENERATE_MODEL:          ${GENERATE_MODEL:-gemini-2.5-flash-lite}
-      GEMINI_API_KEY:          ${GEMINI_API_KEY:-}
-      OPENAI_API_KEY:          ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY:       ${ANTHROPIC_API_KEY:-}
-      # Engine
-      API_KEYS:                ${API_KEYS:-}
-      RATE_LIMIT_PER_MINUTE:   ${RATE_LIMIT_PER_MINUTE:-60}
-      RATE_LIMIT_BURST:        ${RATE_LIMIT_BURST:-20}
-      DELTA_MERGE_THRESHOLD:   ${DELTA_MERGE_THRESHOLD:-500}
-      EMBED_CACHE_SIZE:        ${EMBED_CACHE_SIZE:-50000}
-      QUERY_CACHE_SIZE:        ${QUERY_CACHE_SIZE:-10000}
-      QUERY_CACHE_TTL_SECS:    ${QUERY_CACHE_TTL_SECS:-300}
-      INSTANCE_ID:             ${INSTANCE_ID:-0}
-    volumes:
-      - ./data:/data
-    profiles: ["full"]
+      image:
+        condition: service_healthy

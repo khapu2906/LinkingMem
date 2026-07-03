@@ -1,0 +1,47 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# Full mode — single container, engine + text plugin over unix socket.
+#
+#   docker compose -f docker-compose.full.yml up --build
+#
+# NOTE: this bundles only the text plugin (embed/text, extract, generate,
+# /embed/image caption-only). The image plugin (CLIP backend, /store) is NOT
+# bundled here — use the main docker-compose.yml (HTTP mode) for CLIP mode
+# or image storage.
+#
+# All secrets/config come from .env (copy .env.example → .env and edit).
+# ══════════════════════════════════════════════════════════════════════════════
+
+services:
+
+  engine-full:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: full
+      args:
+        EMBED_MODEL: ${EMBED_MODEL:-all-MiniLM-L6-v2}
+    ports:
+      - "${BIND_PORT:-8000}:8000"
+    environment:
+      BIND_ADDR:               0.0.0.0:8000
+      DATA_DIR:                /data
+      PLUGIN_SOCKET:           /tmp/ai-graph-plugin.sock
+      RUST_LOG:                ${RUST_LOG:-info}
+      # Plugin / LLM
+      EMBED_MODEL:             ${EMBED_MODEL:-all-MiniLM-L6-v2}
+      EMBED_BATCH_SIZE:        ${EMBED_BATCH_SIZE:-32}
+      EXTRACT_MODEL:           ${EXTRACT_MODEL:-gpt-4o-mini}
+      GENERATE_MODEL:          ${GENERATE_MODEL:-gpt-4o-mini}
+      OPENAI_API_KEY:          ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL:         ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      # Engine
+      MASTER_KEY:              ${MASTER_KEY:-}
+      RATE_LIMIT_PER_MINUTE:   ${RATE_LIMIT_PER_MINUTE:-60}
+      RATE_LIMIT_BURST:        ${RATE_LIMIT_BURST:-20}
+      DELTA_MERGE_THRESHOLD:   ${DELTA_MERGE_THRESHOLD:-500}
+      EMBED_CACHE_SIZE:        ${EMBED_CACHE_SIZE:-50000}
+      QUERY_CACHE_SIZE:        ${QUERY_CACHE_SIZE:-10000}
+      QUERY_CACHE_TTL_SECS:    ${QUERY_CACHE_TTL_SECS:-300}
+      INSTANCE_ID:             ${INSTANCE_ID:-0}
+    volumes:
+      - ./data:/data

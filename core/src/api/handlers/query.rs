@@ -252,7 +252,9 @@ pub async fn handle_query_image(
     let _ = normalise(&mut vec);
 
     let llm_generate = req.pipeline.as_ref().map_or(true, |p| p.llm_generate);
-    let prompt       = req.pipeline.as_ref().and_then(|p| p.prompt.clone()).unwrap_or_default();
+    let prompt       = req.pipeline.as_ref().and_then(|p| p.prompt.clone())
+        .or(req.question)
+        .unwrap_or_default();
     let hints        = req.pipeline.as_ref().and_then(|p| p.hints.clone());
 
     let (weights, bidirectional) = resolve_weights(req.mode.as_deref());

@@ -24,5 +24,5 @@ class EmbedRequest(BaseModel):
 class EmbedResponse(BaseModel):
     vector: list[float]
     dim: int
-    caption: str
+    caption: str = ""   # empty when IMAGE_EMBED_BACKEND=clip
     model: str

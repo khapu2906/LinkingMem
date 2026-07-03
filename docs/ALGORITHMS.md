@@ -75,6 +75,16 @@ while queue is not empty AND result.len() < max_nodes:
 
 ## 2. HNSW
 
+> **Implementation note**: this codebase does not implement HNSW itself —
+> `core/src/vector/hnsw.rs` is a thin wrapper around the
+> [`instant-distance`](https://docs.rs/instant-distance) crate
+> (`instant_distance::Builder::default().ef_construction(ef).build(...)`
+> for indexing, `inner.search(&q, &mut search)` for queries). All layer
+> assignment, insertion, and beam-search logic described in §2.2–§2.4 below
+> lives inside that crate, not in this repo. The sections below describe
+> HNSW conceptually — useful for understanding *why* the index behaves the
+> way it does — but do not correspond 1:1 to code you'll find here.
+
 ### 2.1 Structure
 
 HNSW is a multi-layer graph. Every node appears at layer 0. The probability that a node appears at layer L is:
@@ -85,9 +95,9 @@ where mL = 1 / ln(M)
 ```
 
 Parameters:
-- `M` = maximum connections per node (default 16)
-- `ef_construction` = beam width during build (default 200)
-- `ef_search` = beam width during query (default = k×2)
+- `M` = maximum connections per node (config default 16, env `HNSW_M`) — **currently accepted as config but not applied to the index build**; `core/src/vector/hnsw.rs`'s `build()` takes an `_m` parameter that is unused (leading underscore) because `instant-distance`'s `Builder` has no equivalent knob exposed. Only `ef_construction` actually affects the built index today.
+- `ef_construction` = beam width during build (default 200, env `HNSW_EF_CONSTRUCTION`) — passed straight through to `instant_distance::Builder::ef_construction()`.
+- `ef_search` = beam width during query — **not configurable**; the code calls `Search::default()` with no per-query `ef` override.
 
 ### 2.2 Insert Node
 
@@ -223,22 +233,24 @@ vector_sim(node, query) = cosine_sim(embed(node), embed(query))
 ∈ [-1, 1], in practice ∈ [0, 1] with normalized positive embeddings
 ```
 
-**graph_proximity**: rewards nodes that are close to the seed in graph terms.
+**graph_proximity**: rewards nodes that are close to the seed in graph terms. The hop=0 case is the node's own vector similarity, not a constant — and hop>0 is scaled by the traversed edge's weight, not a fixed function of hop alone:
 
 ```
-graph_proximity(hop) = 1 / (hop + 1)
-hop=0 → 1.0
-hop=1 → 0.5
-hop=2 → 0.33
-hop=3 → 0.25
+graph_proximity(node) =
+    max(vector_sim, 0.0)              if hop == 0  (seed node)
+    path_weight / (hop + 1)           if hop > 0   (path_weight = weight of the edge traversed to reach this node)
 ```
 
-**node_weight**: importance of the node in the graph (degree-normalized).
+Two nodes at the same hop can get different proximity depending on the edge weight along the path — this is intentional (a `weight=0.2` edge contributes less than a `weight=1.0` edge at the same hop).
+
+**node_weight**: importance of the node in the graph, normalized by combined degree (in + out), not out-degree alone.
 
 ```
-node_weight = out_degree(node) / max_out_degree
+node_weight = (in_degree(node) + out_degree(node)) / max_combined_degree
 ∈ [0, 1]
 ```
+
+where `max_combined_degree = max(in_degree(n) + out_degree(n) for n in nodes)`, guarded against an all-isolated-nodes graph: if every node has 0 edges, `max_combined_degree` is treated as `1` instead of `0` to avoid a `0/0` divide-by-zero (which previously produced `NaN` scores).
 
 ### 3.2 Presets
 
@@ -253,13 +265,68 @@ node_weight = out_degree(node) / max_out_degree
 
 ### 3.3 Why Not PageRank?
 
-PageRank requires iterative computation over the entire graph — O(V×E) per rebuild. With a frequently changing graph (delta updates), the cost is prohibitive. `node_weight = degree / max_degree` is a sufficiently good approximation, computable in O(1) during CSR construction.
+PageRank requires iterative computation over the entire graph — O(V×E) per rebuild. With a frequently changing graph (delta updates), the cost is prohibitive. `node_weight = (in_degree + out_degree) / max_combined_degree` is a sufficiently good approximation, computable in O(1) during CSR construction.
 
 ---
 
-## 4. Delta Merge
+## 4. Entity Resolution
 
-### 4.1 LSM-Tree Pattern
+At ingest time, each new entity is checked against existing nodes via cosine
+similarity, to merge duplicates instead of creating redundant nodes.
+
+### 4.1 Two-Stage Lookup
+
+```
+resolve(entity_type, embedding):
+    if resolution_mode == "none":
+        return New
+
+    // Stage 1 — main graph, via HNSW (fast approximate search)
+    candidates = node_hnsw.search(embedding, k=5)
+    best = candidates
+        .map(|(id, dist)| (id, 1.0 - dist))                       // HNSW distance → cosine similarity
+        .filter(|(id, sim)| sim >= threshold
+                          && (!match_type || graph.node(id).node_type == entity_type))
+        .max_by_similarity()
+    if best exists: return Existing(best.id)
+
+    // Stage 2 — delta buffer, via linear scan (small by design, not yet in HNSW)
+    best_delta = delta.new_nodes
+        .map(|node| (node.id, node.node_type, cosine_sim(embedding, node.vec)))
+        .filter(|(_, ntype, sim)| sim >= threshold
+                                && (!match_type || ntype == entity_type))
+        .max_by_similarity()
+    if best_delta exists: return Existing(best_delta.id)
+
+    return New
+```
+
+Two lookup stages are needed because the delta buffer isn't in the HNSW
+index yet (it's rebuilt only on merge, see §5) — without the linear-scan
+fallback, entities added since the last merge could never be matched
+against each other.
+
+### 4.2 Intra-Batch Dedup
+
+A single `/ingest/text` or `/ingest/json` call can introduce multiple
+entities that refer to the same real-world thing (e.g. an LLM extracting
+"Alice" twice from different sentences). Entities already decided as `New`
+earlier in the *same* batch are also checked via linear scan before being
+committed — this catches duplicates that wouldn't be visible yet via the
+two-stage lookup above (they aren't in the graph, delta, or HNSW until the
+batch finishes).
+
+### 4.3 Config
+
+- `resolution_mode` — `"embedding"` (default) or `"none"` (env `RESOLUTION_MODE`).
+- `resolution_threshold` — cosine similarity cutoff, default `0.92` (env `RESOLUTION_THRESHOLD`). Higher = stricter (fewer merges).
+- `resolution_match_type` — when `true`, only merge entities with the same `node_type` even if similarity clears the threshold, default `false` (env `RESOLUTION_MATCH_TYPE`).
+
+---
+
+## 5. Delta Merge
+
+### 5.1 LSM-Tree Pattern
 
 ```
 Write path:  new data → DeltaStore (adjacency list, mutable)
@@ -267,7 +334,49 @@ Read path:   query searches BOTH CsrGraph AND DeltaStore
 Compaction:  async merge when delta.size() >= threshold
 ```
 
-### 4.2 Merge Algorithm
+### 5.2 Write-Ahead Log (Crash Recovery)
+
+Every `add_node`/`add_edge` is appended to `data_dir/delta.wal` **before**
+touching in-memory state, so a crash between the two never loses data:
+
+```
+append_wal(entry):
+    line = json_encode(entry)
+    checksum = fnv1a_32(line)            // FNV-1a, no external hash crate
+    file.lock_exclusive()                // fs2 — safe for multiple instances
+                                          // sharing the same WAL directory
+    file.write_line(f"{checksum}\t{line}")
+    file.flush()
+    file.unlock()
+```
+
+On startup, before the delta buffer is usable:
+
+```
+replay_wal():
+    for line in read_lines(delta.wal):
+        (checksum, payload) = line.split_once('\t')
+        if fnv1a_32(payload) != checksum:
+            skip line   // corrupted/partial write from a crash mid-append — ignored, not fatal
+            continue
+        entry = json_decode(payload)
+        apply to in-memory DeltaStore (without re-appending to the WAL)
+    return count_of_entries_replayed
+```
+
+After a successful merge into the main CSR (§5.3), `truncate_wal()` empties
+the file — the data it described now lives in `nodes.json`/`edges.bin`, so
+replaying it again would be redundant (not harmful, since `add_node` on an
+already-present node is idempotent at the CSR-index level, but avoided
+regardless).
+
+The exclusive file lock (`fs2::FileExt::lock_exclusive`) is what makes
+distributed ingest safe: multiple engine instances (different
+`INSTANCE_ID`s) can append to the same shared WAL file without
+interleaving corruption, since each instance's node/edge IDs are
+partitioned by `INSTANCE_ID << 24` (see [data model doc](plan/data-model-fields-and-foreign-keys.md)).
+
+### 5.3 Merge Algorithm
 
 ```
 // 1. drain delta (hold write lock as briefly as possible)
@@ -279,18 +388,29 @@ all_node_vecs = load_all(vectors.bin)
 // 3. load existing edge vectors + endpoints from disk
 (all_edge_vecs, all_endpoints) = load(edge_vectors.bin, edge_endpoints.json)
 
-// 4. merge nodes — assign new numeric ids
+// 4. merge nodes — assign new numeric ids, tracking the remap
 offset = base_graph.num_nodes()
+delta_id_remap = HashMap{}   // old delta-allocated id → new sequential CSR index
 for (i, node) in delta.new_nodes.enumerate():
+    delta_id_remap[node.id] = offset + i
     node.id = offset + i
     merged_nodes.push(node)
 all_node_vecs.extend(delta.new_node_vecs)
 
-// 5. merge edges + edge vecs
+// 5. merge edges + edge vecs — CRITICAL: remap delta edge endpoints before
+// use. Delta edges were allocated with instance-partitioned IDs
+// (e.g. 16_777_216 for INSTANCE_ID=1), which do NOT match the sequential
+// CSR indices assigned in step 4. Forgetting this remap was a real bug
+// (fixed in v0.2.0): CsrGraph::build() indexed out of bounds using the
+// stale delta IDs, silently corrupting the graph on every merge for any
+// non-zero instance.
 all_edges = reconstruct_from_csr(base_graph)
-all_edges.extend(delta.new_edges)
+for edge in delta.new_edges:
+    if delta_id_remap contains edge.from: edge.from = delta_id_remap[edge.from]
+    if delta_id_remap contains edge.to:   edge.to   = delta_id_remap[edge.to]
+    all_edges.push(edge)
 for (edge, vec) in delta.new_edges.zip(delta.new_edge_vecs):
-    all_endpoints.push((edge.from, edge.to))
+    all_endpoints.push((edge.from, edge.to))   // already remapped above
     all_edge_vecs.push(vec)
 
 // 6. build new CSR
@@ -315,7 +435,7 @@ new_edge_hnsw = EdgeHnswIndex::build(all_edge_vecs, all_endpoints, ...)
 
 **Hot-swap**: uses `tokio::sync::RwLock<Arc<T>>`. Queries in flight hold a reference to the old data until they complete — they are never interrupted.
 
-### 4.3 Query with Delta
+### 5.4 Query with Delta
 
 During a query, the engine searches in parallel:
 
@@ -335,9 +455,9 @@ subgraph = bfs_expand_both(csr_graph, delta_graph, seeds, depth=2)
 
 ---
 
-## 5. Token Bucket Rate Limiting
+## 6. Token Bucket Rate Limiting
 
-### 5.1 Algorithm
+### 6.1 Algorithm
 
 Each API key has its own bucket:
 
@@ -366,7 +486,7 @@ consume(bucket):
 
 A fixed window allows a burst of 2× capacity at the boundary (end of the old window + start of the new one). Token bucket provides tighter control — bursts are capped by `capacity`.
 
-### 5.2 Timing-Safe Key Comparison
+### 6.2 Timing-Safe Key Comparison
 
 ```rust
 // DO NOT do this — early exit on first differing byte → timing leak
@@ -384,7 +504,7 @@ XOR each byte pair, OR all results. If all bytes are equal the final result is 0
 
 ---
 
-## 6. Plugin Health Check (TTL Cache)
+## 7. Plugin Health Check (TTL Cache)
 
 Before every request **that uses the plugin**, the engine calls `check_ready()`. For `/query`, the engine first determines whether the pipeline actually needs the plugin — if not, it is skipped entirely:
 
@@ -416,7 +536,7 @@ If `check_ready() == false` → immediately return `503 plugin_unavailable`, wit
 
 ---
 
-## 7. Memory Layout
+## 8. Memory Layout
 
 ### RAM Estimate (100k nodes, 200k edges, dim=384)
 

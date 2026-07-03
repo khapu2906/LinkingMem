@@ -2,19 +2,17 @@
 
 Pipeline:
   1. Receive image_url (http/https or base64 data-URI)
-  2. Call Vision LLM to generate a descriptive caption
+  2. Call Vision LLM (OpenAI-compatible) to generate a descriptive caption
   3. Embed the caption with the same text model as /embed/text
-  4. Return the vector in the shared 768-dim (or model-dim) space
-
-This keeps image nodes in the SAME vector space as text nodes so cross-modal
-similarity search works without any extra infrastructure.
+  4. Return the vector in the shared vector space
 
 Config env vars:
-  IMAGE_CAPTION_MODEL   Vision LLM for captioning (default: same as GENERATE_MODEL
-                        or google/gemini-2.5-flash-lite).
+  IMAGE_CAPTION_MODEL   Vision model for captioning (default: gpt-4o-mini)
                         Must be a vision-capable model.
-                        Examples: openai/gpt-4o, google/gemini-2.5-flash-lite,
-                                  anthropic/claude-haiku-4-5-20251001
+                        Examples: gpt-4o, gpt-4o-mini, llava (Ollama),
+                                  gemini-2.5-flash-lite (via Gemini compat endpoint)
+  OPENAI_BASE_URL       API base URL (inherited from llm.py)
+  OPENAI_API_KEY        API key (inherited from llm.py)
 """
 
 import base64
@@ -27,7 +25,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from .auth import verify_auth
 from .embed import _EMBED_MODEL, _BATCH_SIZE, _encode_sem, get_embedder
-from .llm import default_model, llm_generate
+from .llm import get_client, default_model
 from .schemas import EmbedImageRequest, EmbedImageResponse
 
 log = logging.getLogger(__name__)
@@ -49,15 +47,17 @@ _CAPTION_SYSTEM = (
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB guard
 
 
+_HTTP_HEADERS = {"User-Agent": "ai-graph-engine/0.3 (image-plugin; +https://github.com)"}
+
+
 def _load_image_bytes(image_url: str) -> tuple[bytes, str]:
     """Return (raw_bytes, mime_type). Handles both http(s) and data URIs."""
     if image_url.startswith("data:"):
-        # data:image/jpeg;base64,<data>
         header, _, data = image_url.partition(",")
         mime = header.split(";")[0].removeprefix("data:")
         return base64.b64decode(data), mime
 
-    resp = httpx.get(image_url, follow_redirects=True, timeout=15)
+    resp = httpx.get(image_url, follow_redirects=True, timeout=15, headers=_HTTP_HEADERS)
     resp.raise_for_status()
     content_type = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
     raw = resp.content
@@ -66,74 +66,28 @@ def _load_image_bytes(image_url: str) -> tuple[bytes, str]:
     return raw, content_type
 
 
-def _caption_openai(image_url: str, model_name: str, client) -> str:
-    from openai import OpenAI
-    # OpenAI vision: pass URL directly if http, else convert to data URI
+def caption_image(image_url: str) -> str:
+    """Generate a text caption for the image using the configured Vision LLM."""
+    client = get_client()
+    log.info("captioning image via model=%s", _IMAGE_CAPTION_MODEL)
+
     if image_url.startswith("http"):
         content = [{"type": "image_url", "image_url": {"url": image_url}}]
     else:
         raw, mime = _load_image_bytes(image_url)
         b64 = base64.b64encode(raw).decode()
         content = [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]
+
     content.append({"type": "text", "text": "Describe this image in one dense sentence."})
     resp = client.chat.completions.create(
-        model=model_name,
+        model=_IMAGE_CAPTION_MODEL,
         messages=[
             {"role": "system", "content": _CAPTION_SYSTEM},
-            {"role": "user", "content": content},
+            {"role": "user",   "content": content},
         ],
         max_tokens=200,
     )
     return resp.choices[0].message.content.strip()
-
-
-def _caption_anthropic(image_url: str, model_name: str, client) -> str:
-    raw, mime = _load_image_bytes(image_url)
-    b64 = base64.b64encode(raw).decode()
-    resp = client.messages.create(
-        model=model_name,
-        max_tokens=200,
-        system=_CAPTION_SYSTEM,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}},
-                {"type": "text", "text": "Describe this image in one dense sentence."},
-            ],
-        }],
-    )
-    return resp.content[0].text.strip()
-
-
-def _caption_google(image_url: str, model_name: str, client) -> str:
-    from google.genai import types
-    if image_url.startswith("http"):
-        image_part = types.Part.from_uri(file_uri=image_url, mime_type="image/jpeg")
-    else:
-        raw, mime = _load_image_bytes(image_url)
-        image_part = types.Part.from_bytes(data=raw, mime_type=mime)
-    resp = client.models.generate_content(
-        model=model_name,
-        contents=[image_part, "Describe this image in one dense sentence."],
-        config=types.GenerateContentConfig(
-            system_instruction=_CAPTION_SYSTEM,
-            max_output_tokens=200,
-        ),
-    )
-    return resp.text.strip()
-
-
-def caption_image(image_url: str) -> str:
-    """Generate a text caption for the image using the configured Vision LLM."""
-    from .llm import parse_model, get_client
-    provider, model_name = parse_model(_IMAGE_CAPTION_MODEL)
-    client = get_client(provider)
-    log.info("captioning image via %s/%s", provider, model_name)
-    if provider == "openai":
-        return _caption_openai(image_url, model_name, client)
-    if provider == "anthropic":
-        return _caption_anthropic(image_url, model_name, client)
-    return _caption_google(image_url, model_name, client)
 
 
 @router.post("/embed/image", response_model=EmbedImageResponse)

@@ -164,23 +164,24 @@ fn metrics_track_query_lifecycle() {
 
 #[test]
 fn auth_end_to_end_key_validation() {
-    use ai_graph_engine::middleware::auth::{ApiKeys, extract_key};
+    use ai_graph_engine::middleware::auth::{MasterKey, extract_key};
     use axum::http::{HeaderMap, HeaderValue};
 
-    std::env::set_var("API_KEYS", "prod-key-abc,dev-key-xyz");
-    let keys = ApiKeys::from_env();
+    std::env::set_var("MASTER_KEY", "prod-key-abc");
+    let key = MasterKey::from_env();
 
-    // valid keys
-    assert!(keys.is_valid("prod-key-abc"));
-    assert!(keys.is_valid("dev-key-xyz"));
+    // valid key
+    assert!(key.is_valid("prod-key-abc"));
 
     // invalid
-    assert!(!keys.is_valid("hacker"));
-    assert!(!keys.is_valid("prod-key-ab")); // one char short
+    assert!(!key.is_valid("hacker"));
+    assert!(!key.is_valid("prod-key-ab")); // one char short
 
     // header extraction
     let mut h = HeaderMap::new();
     h.insert("authorization", HeaderValue::from_static("Bearer prod-key-abc"));
     let extracted = extract_key(&h).unwrap();
-    assert!(keys.is_valid(&extracted));
+    assert!(key.is_valid(&extracted));
+
+    std::env::remove_var("MASTER_KEY");
 }

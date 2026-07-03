@@ -20,15 +20,22 @@ LinkingMem combines vector search and graph traversal in one tightly integrated 
 ```
 plugins/                    ← Python (all AI work)
   text/                       text plugin — standalone uv project
-    main.py                     FastAPI: /embed /extract /generate /reason
+    main.py                     FastAPI: /embed /embed/image /extract /generate /reason
     embed.py                    SentenceTransformers + ONNX backend option
+    embed_image.py               Vision LLM caption → text embed (image queries via port 8001)
     extract.py                  LLM entity extraction
     generate.py                 LLM answer generation
     reason.py                   Multi-hop reasoning (/reason)
-    llm.py                      Multi-provider LLM client (gemini/openai/anthropic)
+    llm.py                      OpenAI-compatible LLM client (OpenAI, Ollama, Gemini compat, Groq, etc.)
     schemas.py                  Pydantic models incl. LlmHints
     auth.py                     Bearer token auth (skipped for unix socket)
     pyproject.toml              uv-managed dependencies + dev extras
+  image/                      image plugin — standalone uv project, port 8002
+    main.py                     FastAPI: /store /images/{file} /embed/image
+    embed.py                    Two backends via IMAGE_EMBED_BACKEND: "caption" (Vision LLM,
+                                 shares vector space with text plugin) or "clip" (CLIP image
+                                 encoder — no LLM call, true visual similarity, 512-dim)
+    store.py                    Content-addressed local disk storage (SHA-256)
 
 core/                       ← Rust (all compute)
   src/
@@ -88,22 +95,39 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ```bash
 cp .env.example .env
-# edit .env — set GEMINI_API_KEY at minimum
+# edit .env — set OPENAI_API_KEY at minimum (works with OpenAI, Ollama, Gemini
+# compat, Groq, etc. — see OPENAI_BASE_URL in .env.example)
 ```
 
 Plugin endpoints and query pipeline defaults are in `plugins.toml`.
 
+`.env` is not auto-loaded by either the Rust engine or the Python plugins —
+`source` it into your shell before starting each process:
+```bash
+set -a && source .env && set +a
+```
+
 ### 3. Start Python plugin server
 
+Run from the `plugins/` directory, not `plugins/text/` — `text`'s
+`pyproject.toml` puts `plugins/` on `sys.path` so the `text.*` package
+imports resolve:
 ```bash
-cd plugins/text
-uv sync
-GEMINI_API_KEY=your-key uv run uvicorn text.main:app --host 0.0.0.0 --port 8001 --reload
+cd plugins
+uv sync --project text
+uv run --project text uvicorn text.main:app --host 0.0.0.0 --port 8001 --reload
 ```
 
 **Optional: swap embedding model** for better multilingual support:
 ```bash
-EMBED_MODEL=BAAI/bge-m3 GEMINI_API_KEY=your-key uv run uvicorn text.main:app --port 8001
+EMBED_MODEL=BAAI/bge-m3 uv run --project text uvicorn text.main:app --port 8001
+```
+
+**Optional: image plugin** (for `/query/image`, either caption or CLIP mode —
+also run from `plugins/`):
+```bash
+uv sync --project image
+IMAGE_EMBED_BACKEND=clip uv run --project image uvicorn image.main:app --host 0.0.0.0 --port 8002 --reload
 ```
 
 ### 4. Start Rust engine
@@ -145,7 +169,7 @@ cargo run --bin ingest -- --input ../data/your_data.json --data-dir ../data
 
 **Docker (full stack):**
 ```bash
-cp .env.example .env   # set GEMINI_API_KEY
+cp .env.example .env   # set OPENAI_API_KEY
 docker-compose up
 # localhost:8000  ← Rust engine
 # localhost:8001  ← Python plugin
@@ -237,9 +261,17 @@ curl ... -d '{
 
 ### Query
 
-| Method | Path     | Description                              |
-|--------|----------|------------------------------------------|
-| POST   | `/query` | Full RAG pipeline: embed → search → LLM |
+Full reference (request/response schema for every endpoint below) is in
+[`docs/API_REFERENCE.md`](docs/API_REFERENCE.md). Quick overview:
+
+| Method | Path              | Description                                                        |
+|--------|-------------------|---------------------------------------------------------------------|
+| POST   | `/query`          | Legacy — selects text or vector mode based on fields present       |
+| POST   | `/query/text`     | Text query: embed → HNSW → BFS → score → LLM                       |
+| POST   | `/query/vector`   | Pre-computed embedding — skips the embed step                      |
+| POST   | `/query/node`     | BFS from a known node ID — no HNSW, no LLM, subgraph only           |
+| POST   | `/query/image`    | Image query (URL or base64) — embed via caption or CLIP, see below |
+| POST   | `/query/multihop` | Iterative reasoning — LLM requests graph expansion for up to `max_hops` iterations |
 
 **`POST /query`** request:
 ```json
@@ -316,16 +348,31 @@ All fields except `query` are optional. `mode` sets scoring weights; `options` p
 }
 ```
 
+**`POST /query/image`** — same response format as `/query/text`, but the input is an image:
+```json
+{
+  "image_url": "https://example.com/photo.jpg",
+  "question": "What is shown in this image?"
+}
+```
+The image plugin embeds it via either backend, set with `IMAGE_EMBED_BACKEND`:
+- `caption` (default) — Vision LLM captions the image, then the caption is text-embedded (shares the text plugin's vector space)
+- `clip` — CLIP image encoder embeds the pixels directly, no LLM call, true visual similarity. Requires `EMBED_MODEL=clip-ViT-B-32` on *both* plugins for cross-modal text+image search — see `.env.example`
+
 ### Management
 
-| Method | Path            | Auth | Description                               |
-|--------|-----------------|------|-------------------------------------------|
-| GET    | `/health`       | —    | Liveness check + summary metrics          |
-| GET    | `/metrics`      | —    | Prometheus text format                    |
-| GET    | `/graph/stats`  | —    | Current graph + delta node/edge counts    |
-| GET    | `/nodes`        | —    | Search nodes by name/type                 |
-| GET    | `/nodes/:id`    | —    | Fetch single node by numeric ID           |
-| POST   | `/delta/merge`  | key  | Force an immediate graph rebuild          |
+| Method | Path                    | Auth | Description                               |
+|--------|-------------------------|------|--------------------------------------------|
+| GET    | `/health`               | —    | Liveness check + summary metrics          |
+| GET    | `/metrics`              | —    | Prometheus text format                    |
+| GET    | `/graph/stats`          | —    | Current graph + delta node/edge counts    |
+| GET    | `/nodes`                | —    | Search nodes by name/type                 |
+| GET    | `/nodes/{id}`           | —    | Fetch single node by numeric ID           |
+| GET    | `/edges`                | —    | Search edges                              |
+| GET/POST | `/export/graph`       | key  | Export the graph as JSON or NDJSON        |
+| POST   | `/import/graph`         | key  | Import entities/relations from JSON       |
+| POST   | `/import/graph/upload`  | key  | Import from an uploaded file (multipart)  |
+| POST   | `/delta/merge`          | key  | Force an immediate graph rebuild          |
 
 **`GET /graph/stats`:**
 ```json
@@ -459,24 +506,36 @@ Full list with defaults is in `.env.example`. Key variables:
 | `QUERY_CACHE_TTL_SECS` | `300`   | Query cache TTL in seconds                |
 | `DELTA_MERGE_THRESHOLD`| `500`   | Trigger graph rebuild after N writes      |
 
-**Plugin:**
+**Plugin — endpoints:**
 
-| Variable               | Default                | Description                            |
-|------------------------|------------------------|----------------------------------------|
-| `PLUGIN_URL`           | `http://localhost:8001`| Fallback plugin URL                    |
-| `PLUGIN_TIMEOUT_SECS`  | `60`                   | HTTP timeout for plugin calls          |
-| `GEMINI_API_KEY`       | —                      | Required for extract + generate        |
-| `EMBED_MODEL`          | `all-MiniLM-L6-v2`     | SentenceTransformers model             |
-| `EXTRACT_MODEL`        | `gemini-2.5-flash-lite`| Gemini model for entity extraction     |
-| `GENERATE_MODEL`       | `gemini-2.5-flash-lite`| Gemini model for answer generation     |
+| Variable                      | Default                 | Description                                   |
+|-------------------------------|--------------------------|------------------------------------------------|
+| `PLUGIN_URL`                  | `http://localhost:8001` | Fallback plugin URL (all ops, when unset in `plugins.toml`) |
+| `PLUGIN_CONNECT_TIMEOUT_SECS` | `5`                      | TCP connect timeout                           |
+| `PLUGIN_EMBED_TIMEOUT_SECS`   | `30`                     | HTTP timeout for `/embed*` calls              |
+| `PLUGIN_EXTRACT_TIMEOUT_SECS` | `60`                     | HTTP timeout for `/extract`                   |
+| `PLUGIN_GENERATE_TIMEOUT_SECS`| `120`                    | HTTP timeout for `/generate`                  |
+
+**Plugin — AI models (set on the plugin server, see `.env.example`):**
+
+| Variable              | Default            | Description                                          |
+|-----------------------|--------------------|-------------------------------------------------------|
+| `OPENAI_API_KEY`      | —                  | Required for `/extract` and `/generate`               |
+| `OPENAI_BASE_URL`     | `https://api.openai.com/v1` | OpenAI-compatible endpoint — also works with Gemini compat, Groq, Ollama, LM Studio, vLLM |
+| `EMBED_MODEL`         | `all-MiniLM-L6-v2` | SentenceTransformers model — also read by the image plugin in CLIP mode, see below |
+| `EXTRACT_MODEL`       | `gpt-4o-mini`      | Model for entity extraction                            |
+| `GENERATE_MODEL`      | `gpt-4o-mini`      | Model for answer generation                            |
+| `IMAGE_EMBED_BACKEND` | `caption`          | Image plugin mode: `caption` (Vision LLM → text embed) or `clip` (CLIP image encoder). In `clip` mode, `EMBED_MODEL` must be `clip-ViT-B-32` on *both* plugins so text and image queries share a vector space |
 
 **Auth:**
 
-| Variable               | Default                   | Description                          |
-|------------------------|---------------------------|--------------------------------------|
-| `API_KEYS`             | _(empty = auth disabled)_ | Comma-separated valid API keys       |
-| `RATE_LIMIT_PER_MINUTE`| `60`                      | Requests per minute per key          |
-| `RATE_LIMIT_BURST`     | `10`                      | Burst allowance                      |
+| Variable                       | Default                   | Description                                  |
+|---------------------------------|---------------------------|-----------------------------------------------|
+| `MASTER_KEY`                    | _(empty = auth disabled)_ | Single API key checked on every request       |
+| `RATE_LIMIT_PER_MINUTE`         | `60`                      | Requests per minute per key                   |
+| `RATE_LIMIT_BURST`              | `20`                      | Burst allowance per key                       |
+| `RATE_LIMIT_PUBLIC_PER_MINUTE`  | `120`                     | Requests per minute per IP, unauthenticated routes |
+| `CORS_ALLOWED_ORIGINS`          | _(empty = allow all)_     | Comma-separated allowed origins               |
 
 ---
 
@@ -518,3 +577,5 @@ auth_token = "my-secret"          # Bearer token for HTTP endpoints
 | 10    | ✅     | Multi-hop reasoning (`/query/multihop`, `/reason`)|
 | 11    | ✅     | Distributed ingest (fs2 WAL locking, instance IDs)|
 | 12    | ✅     | `external_id` stable node ID + edge_id + distributed merge fix |
+| 13    | ✅     | Image nodes — image plugin, `/query/image`, cross-modal search (v0.3.0) |
+| 14    | ✅     | CLIP image embedding backend (`IMAGE_EMBED_BACKEND=clip`) — see [CHANGELOG.md](CHANGELOG.md) |

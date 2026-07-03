@@ -1,5 +1,96 @@
 # Changelog
 
+## Unreleased
+
+### Bug fix: `/ingest/text` produced colliding `external_id`s across separate ingest calls
+
+`external_id` was set directly from the LLM extraction response's per-entity
+`id` field (e.g. `"e1"`, `"e2"`) whenever it was non-empty. That ID is scoped
+to a *single* `/ingest/text` response — used internally only to resolve
+`relations[].from`/`to` within the same extraction — and always restarts
+from `"e1"` on every call. Two separate ingests therefore routinely produced
+colliding `external_id`s (e.g. an unrelated "Frank" ingested in one call and
+"Alice" ingested in another both ending up with `external_id: "e1"`),
+silently breaking `external_id`'s documented guarantee of being a stable,
+globally-unique identifier and making `CsrGraph::get_by_external_id()`
+unreliable for anything ingested via `/ingest/text` after more than one call.
+
+Fixed: `/ingest/text` now always derives `external_id` as `"{node_type}:{name}"`
+(the same fallback `/ingest/json` already used when the caller omits an
+`id`), ignoring the LLM's local extraction ID for this purpose entirely.
+The LLM's local ID is still used as before to resolve relations within the
+same response — that usage was already correct and is unaffected.
+
+### Bug fix: `/import/graph` and `/import/graph/upload` never embedded imported nodes/edges (critical)
+
+`apply_import()` in `core/src/api/handlers/export.rs` inserted every imported
+node and edge into the delta buffer with an **empty vector**
+(`s.delta.add_node(info, vec![])`) instead of calling the embed plugin,
+regardless of whether the node had `image_url` set. This was undetected at
+import time (`200 OK`, `nodes_added` reported correctly) but crashed the
+*next* `POST /delta/merge` with:
+
+```
+thread 'tokio-rt-worker' panicked at src/vector/store.rs:75:13:
+assertion `left == right` failed: dimension mismatch in vector store write
+  left: 0
+ right: 512
+```
+
+Worse, the panic fired mid-write — `nodes.json` was already saved with the
+new node count, but `vectors.bin` was only partially written, leaving the
+data directory permanently inconsistent (`vectors.bin size mismatch`
+errors on every subsequent merge attempt until the data directory was
+manually reset).
+
+Fixed by giving `apply_import()` the same embed-then-add flow as
+`/ingest/json`: text nodes are embedded via `/embed/text` (batched), image
+nodes (any node with `image_url` set) via `/embed/image` (one call each),
+and edges via `/embed/text` on their `embed_context`/`full_context`/
+`edge_type`. A plugin failure (e.g. a broken `image_url`) now correctly
+returns `502 bad_gateway` from the import call itself, before anything
+touches the delta buffer — never a delayed crash on merge.
+
+### New feature: CLIP image embedding backend
+
+`plugins/image/embed.py` gained a second backend alongside the original
+Vision LLM caption pipeline, selected via `IMAGE_EMBED_BACKEND`:
+- `caption` (default, unchanged) — Vision LLM captions the image, then the
+  caption is text-embedded.
+- `clip` — a CLIP image encoder (`clip-ViT-B-32`, 512-dim) embeds the image
+  directly. No LLM call, true visual similarity. For cross-modal text+image
+  search in this mode, the text plugin's `EMBED_MODEL` must also be set to
+  `clip-ViT-B-32` so both plugins share the same vector space — `EMBED_MODEL`
+  is intentionally read by both plugins for this reason.
+- CLIP cross-modal (text↔image) cosine similarity runs structurally lower
+  than text-to-text similarity — `CONTEXT_MIN_SCORE` should be lowered
+  (e.g. to ~0.15) when running in `clip` mode, or valid matches get silently
+  dropped below the default 0.3 threshold.
+
+### New field: `question` on `POST /query/image`
+
+Convenience alias for `pipeline.prompt` — lets callers ask a question about
+the retrieved image subgraph without nesting it under `pipeline`. If both
+are set, `pipeline.prompt` wins.
+
+### Config / docs cleanup
+- Removed dead `API_KEYS` env var and the unused `ApiKeys` struct in
+  `core/src/middleware/auth.rs` — auth was always gated by `MASTER_KEY`
+  only; `API_KEYS` was never wired into the live middleware. Docs and
+  `.env.example` now consistently reference `MASTER_KEY`.
+- `.env.example` gained previously-undocumented vars that were already read
+  by the engine or plugins: `HNSW_M`, `HNSW_EF_CONSTRUCTION`,
+  `CORS_ALLOWED_ORIGINS`, `RATE_LIMIT_PUBLIC_PER_MINUTE`,
+  `IMAGE_CAPTION_MODEL`, `IMAGE_LOCAL_DIR`, `IMAGE_SERVE_BASE_URL`,
+  `EMBED_BACKEND`, `IMAGE_AUTO_STORE`.
+- Removed dead `MULTIHOP_DEFAULT_MAX_HOPS` env var (not read anywhere;
+  `/query/multihop`'s default is fixed in code at 2, override per-request
+  via the `max_hops` field).
+- Fixed `RATE_LIMIT_BURST` default inconsistency (was documented as `10` in
+  some places, `20` in others) — the code default is `20`.
+
+---
+
 ## v0.3.0 (2026-06-21)
 
 ### New feature: Image nodes (first-class graph citizens)
@@ -8,7 +99,7 @@ Image nodes live in the same HNSW vector space as text nodes — no separate ind
 
 **Architecture: Vision LLM caption → text embed**
 - Image URL (or base64 data-URI) sent to plugin `/embed/image`
-- Plugin calls configurable Vision LLM (`IMAGE_CAPTION_MODEL` env var, default: `google/gemini-2.5-flash-lite`) to generate a dense text caption
+- Plugin calls a configurable Vision LLM (`IMAGE_CAPTION_MODEL` env var — any model name accepted by the OpenAI-compatible endpoint set via `OPENAI_BASE_URL`; falls back to `GENERATE_MODEL`, then `gpt-4o-mini`) to generate a dense text caption
 - Caption embedded via the same sentence-transformers model → same 384-dim vector space as text nodes
 - Cross-modal similarity search works without any HNSW / VectorStore changes
 
@@ -23,7 +114,7 @@ Separate Python process (default port 8002) with two responsibilities:
 - 50 MB hard limit; MIME-to-extension mapping for JPEG, PNG, GIF, WebP, BMP, TIFF, SVG
 - Path-traversal protection on `GET /images/{filename}`
 
-**Image embedding** (`POST /embed`)
+**Image embedding** (`POST /embed/image`)
 - Same Vision LLM caption pipeline as the text plugin's `/embed/image`
 - Own lazy-loaded sentence-transformers instance (independent from text plugin process)
 - Must use the same `EMBED_MODEL` as the text plugin for cross-modal search to work correctly
@@ -54,7 +145,7 @@ Default: `auto_store = false`.
 - `PLUGIN_EMBED_IMAGE_URL` env var — override for embed_image endpoint.
 - `PLUGIN_IMAGE_STORE_URL` env var — override for image_store endpoint.
 - `IMAGE_AUTO_STORE` env var — runtime override for auto_store (`true`/`false`).
-- `IMAGE_CAPTION_MODEL` env var in Python plugins — vision model (format: `<provider>/<name>`; supports `google/…`, `openai/…`, `anthropic/…`).
+- `IMAGE_CAPTION_MODEL` env var in Python plugins — vision-capable model name accepted by the OpenAI-compatible endpoint (`OPENAI_BASE_URL`). Falls back to `GENERATE_MODEL`, then `gpt-4o-mini`.
 - `IMAGE_LOCAL_DIR` env var in image plugin — storage directory (default: `./data/images`).
 - `IMAGE_SERVE_BASE_URL` env var in image plugin — base URL for returned image URLs (default: `http://localhost:8002`).
 
@@ -63,7 +154,7 @@ Default: `auto_store = false`.
 - `plugins/image/` — new `LinkingMem-image-plugin` v0.1.0 package:
   - `store.py` — content-addressed local storage + static file serving
   - `embed.py` — vision LLM caption + sentence-transformers embed (own model instance)
-  - `main.py` — FastAPI app, lifespan warmup, `/store`, `/images/{file}`, `/embed`, `/health`, `/info`
+  - `main.py` — FastAPI app, lifespan warmup, `/store`, `/images/{file}`, `/embed/image`, `/health`, `/info`
   - `schemas.py`, `auth.py`, `pyproject.toml`
 
 ### Tests

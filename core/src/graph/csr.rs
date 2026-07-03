@@ -1,5 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+fn deserialize_null_f32<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(0.0))
+}
 
 /// Node metadata stored alongside the graph structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7,6 +11,7 @@ pub struct NodeInfo {
     pub id: u32,
     pub name: String,
     pub node_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_f32")]
     pub weight: f32, // combined in+out degree importance (0..1)
     pub props: serde_json::Value,
     /// Verbose description passed to the LLM during answer generation.
@@ -138,9 +143,12 @@ impl CsrGraph {
         // ── node_weight = (out + in) / max_combined ──────────────────────────
         // Using both directions gives a better importance signal than out-degree alone.
         // Hub nodes (many in-edges) and authority nodes (many out-edges) are both rewarded.
+        // unwrap_or(1) does NOT help when max() returns Some(0) (all isolated nodes).
+        // .filter(|&m| m > 0) converts Some(0) → None so unwrap_or(1) kicks in.
         let max_combined = (0..n)
             .map(|i| out_degree[i] + in_degree[i])
             .max()
+            .filter(|&m| m > 0)
             .unwrap_or(1) as f32;
 
         let mut nodes = nodes;

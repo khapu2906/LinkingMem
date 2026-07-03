@@ -22,6 +22,11 @@ impl VectorStore {
     const HEADER_BYTES: usize = 8; // dim(u32) + num_vecs(u32)
 
     pub fn open(path: &Path) -> Result<Self> {
+        // Fresh install — create a minimal empty store (header only: dim=0, num_vecs=0).
+        // The first delta merge will overwrite it with real vectors.
+        if !path.exists() {
+            Self::write(path, 0, &[])?;
+        }
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
 

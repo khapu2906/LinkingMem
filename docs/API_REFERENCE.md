@@ -3,7 +3,7 @@
 Base URL: `http://localhost:8000`
 
 **Auth**: Protected routes require `Authorization: Bearer <api_key>` or `X-API-Key: <api_key>`.
-Set `API_KEYS` env var (comma-separated). If not set → auth disabled (dev mode).
+Set `MASTER_KEY` env var. If not set → auth disabled (dev mode).
 
 ---
 
@@ -14,17 +14,20 @@ Set `API_KEYS` env var (comma-separated). If not set → auth disabled (dev mode
 | POST | `/query/text` | Required | Text query: embed → HNSW → BFS → score → LLM |
 | POST | `/query/vector` | Required | Vector query: HNSW → BFS → score → [LLM], embed step skipped |
 | POST | `/query/node` | Required | Node query: BFS from node_id → score → [LLM], no HNSW |
-| POST | `/query/image` | Required | Image query: vision caption → embed → HNSW → BFS → score → LLM |
+| POST | `/query/image` | Required | Image query: embed (vision caption or CLIP, see `IMAGE_EMBED_BACKEND`) → HNSW → BFS → score → LLM |
 | POST | `/query/multihop` | Required | Multi-hop reasoning: iterative graph expansion until LLM has enough context |
 | POST | `/query` | Required | Legacy — selects text or vector mode based on fields present |
 | POST | `/ingest/text` | Required | LLM entity extraction from raw text, then ingest |
 | POST | `/ingest/json` | Required | Ingest pre-structured entities + relations (supports image nodes via `image_url`) |
+| GET/POST | `/export/graph` | Required | Export the graph as JSON or NDJSON |
+| POST | `/import/graph` | Required | Import entities/relations from a JSON body |
+| POST | `/import/graph/upload` | Required | Import from an uploaded file (multipart) |
 | POST | `/delta/merge` | Required | Force immediate graph rebuild |
 | GET | `/health` | Public | Liveness check + summary |
 | GET | `/metrics` | Public | Prometheus text format |
 | GET | `/graph/stats` | Public | Node/edge counts (main graph + delta) |
 | GET | `/nodes` | Public | Search nodes by name, type, relation, or edge type |
-| GET | `/nodes/:id` | Public | Fetch node by numeric ID |
+| GET | `/nodes/{id}` | Public | Fetch node by numeric ID |
 | GET | `/edges` | Public | Search edges by from, to, or edge type |
 
 **Which endpoint to use:**
@@ -145,7 +148,11 @@ HTTP 404 if `node_id` does not exist.
 
 ## POST /query/image
 
-Query the graph from an image input. The image plugin generates a text caption via Vision LLM, embeds it in the shared vector space, then runs the standard HNSW → BFS → score → LLM pipeline.
+Query the graph from an image input. The image plugin embeds it, then the engine runs the standard HNSW → BFS → score → LLM pipeline.
+
+The image plugin has two embedding backends, set via `IMAGE_EMBED_BACKEND`:
+- `caption` (default): Vision LLM captions the image, then the text plugin embeds the caption text. Shares the text plugin's vector space (`EMBED_MODEL`, 384-dim by default) — good for semantic/descriptive search.
+- `clip`: CLIP image encoder embeds the image directly, no LLM call, 512-dim. For cross-modal text+image search in this mode, the text plugin's `EMBED_MODEL` must also be set to `clip-ViT-B-32` so text and image queries land in the same vector space.
 
 This enables cross-modal search: "find nodes related to this photo" returns the same result format as `/query/text`.
 
@@ -154,6 +161,7 @@ This enables cross-modal search: "find nodes related to this photo" returns the 
 ```json
 {
   "image_url": "https://example.com/product.jpg",
+  "question": "What is shown in this image?",
   "pipeline": { "llm_generate": true },
   "mode": "semantic",
   "response": "standard",
@@ -167,7 +175,9 @@ This enables cross-modal search: "find nodes related to this photo" returns the 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `image_url` | string | **yes** | `http(s)://` URL or `data:<mime>;base64,<payload>` data-URI. Max 4096 characters |
+| `question` | string | no | Question to ask the LLM about the retrieved subgraph. Convenience alias for `pipeline.prompt` — if both are set, `pipeline.prompt` wins. When omitted, the LLM summarises the subgraph without a specific question |
 | `pipeline.llm_generate` | bool | no | Default: `true` |
+| `pipeline.prompt` | string | no | Same as `question` above; takes priority if both are set |
 | `pipeline.hints` | object | no | Per-request LLM customization — see [LlmHints](#llmhints) |
 | `mode` | string | no | Scoring preset |
 | `response` | string | no | Verbosity: `minimal` `standard` `full` |
@@ -236,9 +246,7 @@ Applies to all query endpoints.
 | `context_top_n` | int | 50 | Top-N nodes passed to the LLM as context |
 | `context_min_score` | float | 0.3 (0.0 for `/query/node`) | Minimum score to include a node in LLM context |
 | `bidirectional` | bool | false | Traverse edges in both directions during BFS |
-| `weights.alpha` | float | — | Override α (vector_sim weight) |
-| `weights.beta` | float | — | Override β (graph_proximity weight) |
-| `weights.gamma` | float | — | Override γ (node_weight weight) |
+| `weights` | object | from `mode` | Override the scoring weights. **All three sub-fields (`alpha`, `beta`, `gamma`) must be provided together** — there are no per-field defaults, so sending e.g. `{"alpha": 0.6}` alone fails request validation. Omit `weights` entirely to use `mode`'s preset. |
 
 ## Response Format
 
@@ -266,6 +274,7 @@ Applies to all query endpoints.
         "name": "Bob",
         "type": "Person",
         "props": { "role": "CTO" },
+        "full_context": "Bob is the CTO of Acme Corp, leading the engineering team since 2019.",
         "score": 0.847,
         "vector_sim": 0.91,
         "hop": 0,
@@ -318,10 +327,12 @@ Applies to all query endpoints.
 | `name` | string | Entity name |
 | `type` | string | Entity type (Person, Company, …) |
 | `props` | object | Arbitrary metadata |
+| `full_context` | string | Verbose description, always present |
 | `score` | float | Composite relevance score (0–1) |
 | `vector_sim` | float | Cosine similarity with query (0–1) |
 | `hop` | int | BFS distance from seed (0 = seed node) |
 | `is_seed` | bool | Directly selected by HNSW (or the seed node_id for `/query/node`) |
+| `image_url` | string | Present only on image nodes (URL or base64 data-URI). Omitted for text nodes |
 
 **Cache hit**: when `cache_hit: true`, `total_ms` < 5 ms and no timing breakdown is included.
 
@@ -402,6 +413,7 @@ The plugin assigns `full_context` to each entity and relation automatically.
 | `resolved` | Entities merged into an existing node (entity resolution) |
 | `delta_size` | Entries in the delta buffer after ingest |
 | `merge_triggered` | `true` if a background graph rebuild was triggered |
+| `message` | Optional status note, e.g. `"no entities"` when extraction found nothing to ingest. Omitted otherwise |
 
 ---
 
@@ -456,21 +468,28 @@ Ingest pre-structured entities + relations directly (no LLM extraction).
 }
 ```
 
+`entities`/`relations` are parsed as loose JSON (not strictly validated) — the
+"Required" column below describes what you *should* send for correct
+behavior, not what the server enforces. Missing fields are not rejected;
+they silently fall back to an empty/default value (missing `name`/`type` →
+`""`/`"Entity"`, missing `props` → `null`, missing `weight` → `1.0`), which
+usually isn't what you want.
+
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `entities` | array | yes | List of entities to ingest |
-| `entities[].id` | string | yes | Unique ID within this batch |
-| `entities[].name` | string | yes | Entity display name |
-| `entities[].type` | string | yes | Entity type label |
-| `entities[].props` | object | yes | Metadata; use `{}` if none |
+| `entities[].id` | string | recommended | Unique ID within this batch. Also becomes the node's stable `external_id` |
+| `entities[].name` | string | recommended | Entity display name. Silently becomes `""` if omitted |
+| `entities[].type` | string | recommended | Entity type label. Silently becomes `"Entity"` if omitted |
+| `entities[].props` | object | recommended | Metadata; use `{}` if none. Silently becomes `null` if omitted |
 | `entities[].full_context` | string | no | Verbose description — included in LLM context when generating answers |
 | `entities[].embed_context` | string | no | Short dense text for NodeHnswIndex embedding. Falls back to `full_context` then `name` |
-| `entities[].image_url` | string | no | `http(s)://` URL or `data:<mime>;base64,...` URI. When present, the engine calls `/embed/image` (Vision LLM caption → embed) instead of `/embed/text` for this node. The resulting vector lives in the same space as text nodes. |
+| `entities[].image_url` | string | no | `http(s)://` URL or `data:<mime>;base64,...` URI. When present, the engine calls `/embed/image` (Vision LLM caption or CLIP, see `IMAGE_EMBED_BACKEND`) instead of `/embed/text` for this node. The resulting vector lives in the same space as text nodes. |
 | `relations` | array | yes | List of relations |
 | `relations[].from` | string | yes | Source entity ID |
 | `relations[].to` | string | yes | Target entity ID |
-| `relations[].type` | string | yes | Relation label |
-| `relations[].weight` | float | yes | Confidence/strength (0.0–1.0) |
+| `relations[].type` | string | recommended | Relation label |
+| `relations[].weight` | float | no | Confidence/strength (0.0–1.0). Defaults to `1.0` if omitted |
 | `relations[].full_context` | string | no | Verbose description of the relation — included in LLM context |
 | `relations[].embed_context` | string | no | Short dense text for EdgeHnswIndex embedding. Falls back to `full_context` then `type` |
 | `resolution` | object | no | Same as `/ingest/text` |
@@ -480,6 +499,82 @@ Ingest pre-structured entities + relations directly (no LLM extraction).
 ### Response
 
 Same as `/ingest/text`.
+
+---
+
+## GET/POST /export/graph
+
+Export the full graph (base CSR + pending delta) as a self-contained file.
+Nodes and edges reference each other by **name**, not numeric ID, so the
+file can be re-imported into a fresh instance.
+
+`GET /export/graph?format=json` (default) or `?format=ndjson`. `POST
+/export/graph` accepts the same `format` field in a JSON body instead of a
+query param — useful when a client library prefers POST.
+
+**JSON format** (`Content-Disposition: attachment; filename="graph_export.json"`):
+```json
+{
+  "version": "1",
+  "exported_at": "2026-07-03T12:00:00Z",
+  "stats": { "nodes": 1240, "edges": 4832 },
+  "nodes": [
+    {
+      "name": "Alice",
+      "node_type": "Person",
+      "props": { "role": "CEO" },
+      "full_context": "Alice is the CEO of Acme Corp...",
+      "embed_context": "Alice, CEO at Acme Corp",
+      "image_url": null
+    }
+  ],
+  "edges": [
+    {
+      "from": "Alice",
+      "to": "Acme Corp",
+      "edge_type": "works_at",
+      "weight": 1.0,
+      "full_context": "Alice has worked at Acme Corp as CEO since 2018.",
+      "embed_context": "Alice is CEO at Acme Corp"
+    }
+  ]
+}
+```
+
+**NDJSON format** (`?format=ndjson`) — one JSON object per line, `type` field discriminates:
+```
+{"type":"meta","version":"1","exported_at":"...","nodes":1240,"edges":4832}
+{"type":"node","name":"Alice","node_type":"Person","props":{"role":"CEO"},...}
+{"type":"edge","from":"Alice","to":"Acme Corp","edge_type":"works_at","weight":1.0,...}
+```
+
+**Note**: exported nodes carry `name`/`node_type`/`props`/`full_context`/`embed_context`/`image_url` only — no `id` or `external_id`. On import, `external_id` is always regenerated as `"{node_type}:{name}"`, so a custom `external_id` set at ingest time is **not** preserved across an export → import round trip.
+
+---
+
+## POST /import/graph
+
+Import entities/relations from a JSON body in the same shape as the export format above (`GraphExport`: `version`, `exported_at`, `stats`, `nodes`, `edges`).
+
+Nodes whose `name` already matches an existing node are skipped silently (no merge, no error). Edges referencing a `from`/`to` name that doesn't resolve to any node (existing or just-imported) are counted in `skipped_edges`, not rejected as an error.
+
+### Response
+```json
+{
+  "nodes_added": 18,
+  "edges_added": 31,
+  "skipped_edges": 0,
+  "delta_size": 49
+}
+```
+
+Imported nodes/edges land in the delta buffer — call `POST /delta/merge` to flush them into the main graph immediately, or wait for the auto-merge threshold.
+
+---
+
+## POST /import/graph/upload
+
+Same as `POST /import/graph`, but accepts a file upload (`Content-Type: multipart/form-data`, field name **`file`**) instead of a raw JSON body. Auto-detects JSON vs. NDJSON by attempting to parse as full `GraphExport` JSON first, falling back to line-by-line NDJSON parsing. Response is identical to `/import/graph`.
 
 ---
 
@@ -570,7 +665,7 @@ Search nodes by name, type, relation, or edge type.
 | Param | Type | Description |
 |-------|------|-------------|
 | `q` | string | Substring search on name (case-insensitive) |
-| `type` | string | Exact entity type match |
+| `type` | string | Entity type match (case-insensitive) |
 | `related_to` | int | Return only nodes connected to this node ID |
 | `direction` | string | Edge direction for `related_to`: `out` (default) \| `in` \| `both` |
 | `edge_type` | string | Filter by edge type (combine with `related_to` or use standalone) |
@@ -600,7 +695,7 @@ When `edge_type` is used without `related_to`: scans all edges O(E) — use `lim
 
 ---
 
-## GET /nodes/:id
+## GET /nodes/{id}
 
 Fetch a node by its numeric ID.
 
@@ -663,19 +758,26 @@ HTTP 400 if no filter is provided. HTTP 404 if `from`/`to` node does not exist.
 
 ## Error Responses
 
-All errors return JSON:
+Most errors (routed through the unified `ApiError` type) return:
 
 ```json
 { "error": "<human-readable message>", "code": "<error_code>" }
 ```
 
+**Exception**: 401 and 429 are produced by the auth middleware, which runs
+*before* `ApiError` handling, and use a different shape with no `code` field:
+
+```json
+{ "error": "invalid or missing API key", "hint": "set Authorization: Bearer <key> or X-API-Key: <key>" }
+```
+
 | Status | Code | When |
 |--------|------|------|
 | 400 | `bad_request` | Invalid request (missing field, wrong type, empty query, …) |
-| 401 | — | Missing or invalid API key |
+| 401 | *(no `code` — see `{error, hint}` shape above)* | Missing or invalid `MASTER_KEY` |
+| 404 | `not_found` | Node not found |
 | 422 | `unprocessable_entity` | Valid request body but contents cannot be processed |
-| 429 | — | Rate limit exceeded |
-| 404 | — | Node not found |
+| 429 | *(no `code` — see `{error, hint}` shape above)* | Rate limit exceeded |
 | 502 | `bad_gateway` | Plugin call failed (embed / extract / generate error) |
 | 503 | `plugin_unavailable` | Plugin server not ready. For `/query`: only possible when the pipeline actually needs the plugin (`vector` absent or `llm_generate=true`). A pure graph query (`vector` + `llm_generate=false`) never returns 503. |
 | 500 | `internal_error` | Unexpected internal error |

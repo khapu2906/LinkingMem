@@ -18,8 +18,8 @@
 # Embedding plugin  →  POST /embed/text
 # ------------------------------------------------------------
 [plugins.embed_text]
-transport = "unix"
-socket    = "/tmp/ai-graph-plugin.sock"
+transport = "http"
+url       = "http://localhost:8001"
 
 # ------------------------------------------------------------
 # Image embedding plugin  →  POST /embed/image
@@ -46,15 +46,15 @@ url       = "http://localhost:8002"
 # Entity extraction plugin  →  POST /extract
 # ------------------------------------------------------------
 [plugins.extract]
-transport = "unix"
-socket    = "/tmp/ai-graph-plugin.sock"
+transport = "http"
+url       = "http://localhost:8001"
 
 # ------------------------------------------------------------
 # Answer generation plugin  →  POST /generate
 # ------------------------------------------------------------
 [plugins.generate]
-transport = "unix"
-socket    = "/tmp/ai-graph-plugin.sock"
+transport = "http"
+url       = "http://localhost:8001"
 
 # ============================================================
 # Query pipeline defaults

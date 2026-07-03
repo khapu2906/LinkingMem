@@ -52,14 +52,22 @@ graph TD
         VecStore["VectorStore (mmap)"]
     end
 
-    subgraph Python["🐍 Python Plugin :8001"]
+    subgraph Python["🐍 Text Plugin :8001"]
         Embed["/embed/text\nSentenceTransformers"]
+        EmbedImg["/embed/image\ncaption-mode only"]
         Extract["/extract\nLLM"]
         Generate["/generate\nLLM"]
+        Reason["/reason\nmulti-hop"]
+    end
+
+    subgraph Image["🐍 Image Plugin :8002"]
+        Store["/store\ncontent-addressed"]
+        EmbedImage2["/embed/image\ncaption or clip"]
     end
 
     Client -->|HTTP| Rust
     QE -->|"HTTP / Unix socket\nTTL health cache"| Python
+    QE -->|"HTTP\nimage queries"| Image
 ```
 
 ### Separation of Concerns
@@ -74,8 +82,10 @@ graph TD
 
 **Python** handles all AI:
 - Text embedding (SentenceTransformers)
+- Image embedding — text plugin's `/embed/image` (caption-only) or the separate image plugin's `/embed/image` (caption or CLIP backend, see §3)
 - Entity extraction (LLM) — returns `full_context` for each entity and relation
 - Answer generation (LLM)
+- Multi-hop reasoning steps (`/reason`)
 
 Reason: Rust lacks a mature AI ecosystem. Python lacks the performance required for graph/vector compute. Each side focuses on its strengths.
 
@@ -102,6 +112,30 @@ Reason: Rust lacks a mature AI ecosystem. Python lacks the performance required 
 - `props`: arbitrary JSON metadata
 - `full_context`: verbose description — passed to the **LLM** when generating an answer. May be long.
 - `embed_context`: short dense description — used to **embed into NodeHnswIndex**. Optional; falls back to `full_context`, then `name` if absent.
+- `image_url`: optional `http(s)://` URL or base64 data-URI. When present, the node is treated as an image node — see below.
+
+### Image nodes and multimodal embedding
+
+Image nodes share the same `NodeHnswIndex` as text nodes — there is no
+separate image index. The image plugin (`plugins/image/`, port 8002)
+produces the embedding vector via one of two backends, selected by
+`IMAGE_EMBED_BACKEND`:
+
+- **`caption`** (default): a Vision LLM captions the image, then the caption
+  text is embedded with the same sentence-transformers model the text
+  plugin uses (`EMBED_MODEL`, 384-dim by default). Text and image nodes land
+  in the same vector space automatically, so a text query can retrieve an
+  image node by semantic description. Costs one LLM call per image.
+- **`clip`**: a CLIP image encoder embeds the pixels directly — no LLM call,
+  512-dim, true visual similarity (image-to-image search). For a text query
+  to retrieve CLIP-embedded image nodes, the text plugin must *also* run
+  with `EMBED_MODEL=clip-ViT-B-32` (CLIP's text tower), otherwise the text
+  embedding dimension won't match the index. CLIP cross-modal cosine
+  similarity runs structurally lower than text-to-text similarity, so
+  `CONTEXT_MIN_SCORE` should be lowered (e.g. to ~0.15) in this mode.
+
+See `docs/PLUGIN_INTERFACE.md` (`POST /embed/image`) for the full request/
+response schema of both backends.
 
 ### Edge
 
@@ -246,10 +280,24 @@ Prometheus-compatible counters + histograms, purely atomic — no locks:
 |---|---|---|---|
 | GET | `/health` | Public | Status + metrics summary |
 | GET | `/metrics` | Public | Prometheus text format |
-| POST | `/query` | Required | Query the knowledge graph |
+| GET | `/graph/stats` | Public | Current graph + delta node/edge counts |
+| GET | `/nodes` | Public | Search nodes by name/type |
+| GET | `/nodes/{id}` | Public | Fetch single node by numeric ID |
+| GET | `/edges` | Public | Search edges |
+| POST | `/query` | Required | Legacy — selects text or vector mode based on fields present |
+| POST | `/query/text` | Required | Text query: embed → HNSW → BFS → score → LLM |
+| POST | `/query/vector` | Required | Pre-computed embedding — skips the embed step |
+| POST | `/query/node` | Required | BFS from a known node ID — no HNSW, no LLM |
+| POST | `/query/image` | Required | Image query (URL or base64) — caption or CLIP embed |
+| POST | `/query/multihop` | Required | Iterative reasoning — up to `max_hops` graph expansions |
 | POST | `/ingest/text` | Required | Ingest raw text |
 | POST | `/ingest/json` | Required | Ingest structured payload |
+| GET/POST | `/export/graph` | Required | Export the graph as JSON or NDJSON |
+| POST | `/import/graph` | Required | Import entities/relations from JSON |
+| POST | `/import/graph/upload` | Required | Import from an uploaded file (multipart) |
 | POST | `/delta/merge` | Required | Force-merge the delta buffer |
+
+Full request/response schema for every endpoint is in [`API_REFERENCE.md`](/API_REFERENCE).
 
 ### Query Request
 
@@ -289,6 +337,7 @@ Or with a pre-computed vector (skips the embed step):
         "name": "Alice Johnson",
         "type": "Person",
         "props": { "role": "CEO" },
+        "full_context": "Alice Johnson is the CEO of Acme Corp since 2018...",
         "score": 0.847,
         "vector_sim": 0.91,
         "hop": 0,

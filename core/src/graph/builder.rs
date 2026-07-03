@@ -53,6 +53,12 @@ pub fn save(graph: &CsrGraph, storage: &dyn StorageBackend) -> Result<()> {
 
 /// Load graph from snapshot files via the given storage backend.
 pub fn load(storage: &dyn StorageBackend) -> Result<CsrGraph> {
+    // Fresh install — no snapshot yet.
+    if !storage.exists("nodes.json") {
+        tracing::info!("loaded graph: 0 nodes, 0 edges (fresh install)");
+        return Ok(CsrGraph::build(vec![], &[]));
+    }
+
     let nodes_json = storage.read_string("nodes.json")?;
     let nodes: Vec<NodeInfo> = serde_json::from_str(&nodes_json)?;
 

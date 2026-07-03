@@ -11,10 +11,8 @@ dependencies = [
     # CPU-only torch — much smaller than CUDA build, sufficient for local embed
     "torch==2.4.1",
     "numpy==1.26.4",
-    # LLM providers — install only the one you need (all are optional except gemini default)
-    "google-genai>=1.0.0",          # LLM_PROVIDER=gemini (default)
-    # "openai>=1.0.0",              # LLM_PROVIDER=openai
-    # "anthropic>=0.40.0",          # LLM_PROVIDER=anthropic
+    # OpenAI-compatible LLM client (works with OpenAI, Ollama, Gemini compat, Groq, etc.)
+    "openai>=1.0.0",
     # ONNX backend — for EMBED_BACKEND=onnx (faster inference, no PyTorch at runtime)
     # "optimum[onnxruntime]>=1.16",
 ]

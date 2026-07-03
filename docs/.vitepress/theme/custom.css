@@ -1,0 +1,75 @@
+/**
+ * Brand color override — see docs/.vitepress/theme/index.mts
+ */
+:root {
+  --vp-c-brand-1: #e27575;
+  --vp-c-brand-2: #cb6969;
+  --vp-c-brand-3: #b55e5e;
+  --vp-c-brand-soft: color-mix(in srgb, #e27575 14%, transparent);
+
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: var(--vp-c-brand-1);
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: var(--vp-c-brand-2);
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: #ffffff;
+  --vp-button-brand-active-bg: var(--vp-c-brand-3);
+}
+
+.dark {
+  --vp-c-brand-1: #e88f8f;
+  --vp-c-brand-2: #e27575;
+  --vp-c-brand-3: #cb6969;
+}
+
+/* Home hero gradient text uses these */
+:root {
+  --vp-home-hero-name-color: var(--vp-c-brand-1);
+}
+
+/**
+ * Mermaid diagram pan/zoom — see initMermaidZoom() in theme/index.mts.
+ * The container needs a bounded, non-scrolling viewport for svg-pan-zoom's
+ * own drag/scroll handling to take over instead of the page scrolling.
+ */
+.mermaid {
+  position: relative;
+  height: 480px;
+  max-height: 70vh;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  background-color: var(--vp-c-bg-soft);
+  overflow: hidden;
+  cursor: grab;
+}
+
+.mermaid:active {
+  cursor: grabbing;
+}
+
+.mermaid > svg {
+  display: block;
+}
+
+/* svg-pan-zoom's injected +/-/reset control icons */
+.mermaid svg .svg-pan-zoom-control {
+  opacity: 0.65;
+  transition: opacity 0.15s;
+}
+
+.mermaid:hover svg .svg-pan-zoom-control {
+  opacity: 1;
+}
+
+.mermaid svg .svg-pan-zoom-control rect {
+  fill: var(--vp-c-bg-elv);
+}
+
+.mermaid svg .svg-pan-zoom-control path,
+.mermaid svg .svg-pan-zoom-control polygon,
+.mermaid svg .svg-pan-zoom-control line {
+  fill: var(--vp-c-text-1);
+  stroke: var(--vp-c-text-1);
+}
