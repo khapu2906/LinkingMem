@@ -53,22 +53,21 @@ LinkingMem/
 │       │
 │       ├── api/
 │       │   ├── handlers/
-│       │   │   ├── query.rs     POST /query
+│       │   │   ├── query.rs     POST /query /query/text /query/vector /query/node /query/image /query/multihop
 │       │   │   ├── ingest.rs    POST /ingest/text  POST /ingest/json
-│       │   │   ├── admin.rs     GET /health /metrics /graph/stats /nodes
-│       │   │   └── export.rs    GET /export (graph export endpoints)
+│       │   │   ├── admin.rs     GET /health /metrics /graph/stats /nodes /nodes/{id} /edges, POST /delta/merge
+│       │   │   └── export.rs    GET|POST /export/graph, POST /import/graph /import/graph/upload
 │       │   ├── dto/
-│       │   │   ├── query.rs     QueryReq + PipelineControl + QueryResponse
+│       │   │   ├── query.rs     QueryTextReq + QueryVectorReq + QueryNodeReq + QueryImageReq + QueryMultihopReq + QueryReq (legacy) + PipelineControl + QueryResponse
 │       │   │   ├── ingest.rs    IngestTextReq + IngestJsonReq + IngestResponse
 │       │   │   └── export.rs    ExportRequest + ExportResponse
 │       │   └── error.rs         ApiError — unified error type (400/422/503/502/500)
 │       │
 │       ├── middleware/
-│       │   └── auth.rs          API key auth + token-bucket rate limiter
+│       │   └── auth.rs          Single MASTER_KEY auth + token-bucket rate limiter
 │       │
 │       └── bin/
-│           ├── server.rs        Entry point: HTTP server
-│           └── ingest.rs        CLI one-time data prep
+│           └── ingest.rs        CLI one-time data prep (the HTTP server entry point is src/main.rs, binary name "server")
 │
 ├── plugins/                     ← Python plugin servers
 │   ├── text/                    ← Text plugin (port 8001)
@@ -78,14 +77,14 @@ LinkingMem/
 │   │   ├── extract.py           Entity extraction (LLM)
 │   │   ├── generate.py          Answer generation (LLM)
 │   │   ├── reason.py            Multi-hop reasoning
-│   │   ├── llm.py               LLM client abstraction (OpenAI / Anthropic / Google)
+│   │   ├── llm.py               OpenAI-compatible LLM client (works with OpenAI, Ollama, Gemini compat, Groq, etc. via OPENAI_BASE_URL)
 │   │   ├── schemas.py           Pydantic request/response schemas
 │   │   └── auth.py              Plugin-side Bearer auth helpers
 │   │
 │   └── image/                   ← Image plugin (port 8002)
-│       ├── main.py              FastAPI: /health /info /store /images/{file} /embed
+│       ├── main.py              FastAPI: /health /info /store /images/{file} /embed/image
 │       ├── store.py             POST /store + GET /images/{filename}: content-addressed local disk storage
-│       ├── embed.py             POST /embed: vision LLM caption → sentence-transformers embed
+│       ├── embed.py             POST /embed/image: IMAGE_EMBED_BACKEND=caption (vision LLM caption → sentence-transformers embed) or =clip (CLIP image encoder, no LLM call)
 │       ├── schemas.py           Pydantic schemas (StoreRequest/Response, EmbedRequest/Response)
 │       └── auth.py              Plugin-side Bearer auth helpers
 │
@@ -114,8 +113,8 @@ LinkingMem/
 
 ```mermaid
 flowchart TD
-    REQ["POST /query\n{query, vector?}"]
-    AUTH["Auth middleware\nAPI key + rate limit"]
+    REQ["POST /query/text | /query/vector | /query/node | /query/image | /query/multihop"]
+    AUTH["Auth middleware\nMASTER_KEY + rate limit"]
     NEED{"needs_embed\nOR needs_generate?"}
     HEALTH{"Plugin ready?\nTTL-cached 5s"}
     E503["503 plugin_unavailable"]
@@ -269,7 +268,7 @@ A plugin is any HTTP server implementing the plugin interface. The reference set
 | Plugin | Port | Endpoints |
 |--------|------|-----------|
 | Text plugin | 8001 | `POST /embed/text`, `POST /embed/image`, `POST /extract`, `POST /generate`, `POST /reason` |
-| Image plugin | 8002 | `POST /store`, `GET /images/{file}`, `POST /embed` |
+| Image plugin | 8002 | `POST /store`, `GET /images/{file}`, `POST /embed/image` |
 
 The Rust engine calls plugins via `plugin.rs` — an HTTP/Unix-socket client with a **TTL-cached health check**:
 - Before every request **that uses the plugin**, the engine calls `check_ready()`

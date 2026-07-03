@@ -144,6 +144,11 @@ pub struct QueryImageReq {
     #[validate(length(min = 1, max = 4_096, message = "image_url must be 1–4096 characters"))]
     pub image_url: String,
 
+    /// Optional question to ask about the image. Convenience alias for `pipeline.prompt`.
+    #[validate(length(max = 4_096, message = "question must be ≤4096 characters"))]
+    #[serde(default)]
+    pub question: Option<String>,
+
     #[serde(default)]
     pub pipeline: Option<PipelineControl>,
 

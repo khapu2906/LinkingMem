@@ -1,6 +1,17 @@
 # Roadmap — AI Graph Engine
 
-## v0.1.0 — Current ✅
+> **Note on version numbers**: this document tracks thematic milestones, not
+> released version numbers — see [CHANGELOG.md](../CHANGELOG.md) for what
+> has actually shipped under each version. In practice, released versions
+> have shipped whatever prerequisite/unplanned work was ready at the time
+> (e.g. `v0.2.0` shipped only the `external_id`/`edge_id`/merge-fix
+> prerequisites below, not the full "Observability" milestone; `v0.3.0`
+> shipped Image nodes, a feature not itemized in this roadmap at all). The
+> version numbers below (`v0.3.0 — Plugin Ecosystem` etc.) describe
+> **future, unshipped** milestones and do not correspond to the CHANGELOG
+> entries of the same number.
+
+## Foundation — shipped ✅
 
 Core engine, fully functional for single-node deployments.
 
@@ -11,7 +22,7 @@ Core engine, fully functional for single-node deployments.
 - BFS graph expansion, entity resolution at ingest time
 - Query result cache (moka, TTL-based), embed cache (LRU)
 - Response profiles: `minimal / standard / full`
-- API key auth + per-key token-bucket rate limiter
+- Single `MASTER_KEY` auth + per-key token-bucket rate limiter
 - Prometheus metrics (`/metrics`)
 - Multi-hop reasoning (`/query/multihop`, iterative LLM)
 - Distributed ingest (WAL file locking, instance-partitioned node IDs)
@@ -25,12 +36,20 @@ Core engine, fully functional for single-node deployments.
 - `/generate` — LLM answer generation
 - `/reason` — multi-hop reasoning step
 - Unix socket transport (`transport = "unix"` in plugins.toml)
-- Model format: `provider/model-name` (e.g. `openai/gpt-4o-mini`)
-- Providers: `google`, `openai`, `anthropic`
+- Single OpenAI-compatible LLM client (`OPENAI_API_KEY` + `OPENAI_BASE_URL`) — works with OpenAI, Ollama, Gemini compat, Groq, etc. by pointing `OPENAI_BASE_URL` at the provider; model names are passed through as-is, no provider-prefix parsing
 
 **Deployment**
 - Two Docker targets: `engine` (Rust only) and `full` (Rust + Python, unix socket)
 - docker-compose: HTTP mode (2 containers) and full mode (1 container)
+
+---
+
+## Also shipped (see [CHANGELOG.md](../CHANGELOG.md) for details)
+
+Not part of the original milestone plan below, but already released:
+
+- **Image nodes** (`v0.3.0`) — image plugin (`plugins/image/`), `POST /query/image`, `POST /embed/image`, content-addressed local image storage, cross-modal text+image search
+- **CLIP image embedding backend** (`Unreleased`) — `IMAGE_EMBED_BACKEND=clip`, true visual similarity search with no LLM call, shares vector space with the text plugin via `EMBED_MODEL=clip-ViT-B-32`
 
 ---
 
@@ -51,7 +70,7 @@ Targets: easier debugging, better introspection, smoother onboarding.
 
 ---
 
-## v0.3.0 — Plugin Ecosystem
+## v0.4.0 — Plugin Ecosystem
 
 Targets: make it easy to write and distribute custom plugins.
 
@@ -59,11 +78,11 @@ Targets: make it easy to write and distribute custom plugins.
 - [ ] **Plugin registry** — `plugins.toml` supports multiple named plugins, engine routes by capability
 - [ ] **Embed plugin separation** — embed, extract, generate can run as completely separate services (already partly supported, needs docs + examples)
 - [ ] **Data hook plugin** — `POST /on_merge` notification after each merge (push to S3, notify downstream, etc.)
-- [ ] **Ollama provider** — `ollama/llama3.2` model format, maps to OpenAI-compatible base URL
+- [x] **Ollama support** — already works today: point `OPENAI_BASE_URL=http://localhost:11434/v1` at a running Ollama instance, no special model-name format needed (see README Environment Variables)
 
 ---
 
-## v0.4.0 — Performance & Scale
+## v0.5.0 — Performance & Scale
 
 Targets: handle larger graphs and higher query throughput.
 
@@ -75,7 +94,7 @@ Targets: handle larger graphs and higher query throughput.
 
 ---
 
-## v0.5.0 — Cluster (primary / replica)
+## v0.6.0 — Cluster (primary / replica)
 
 Targets: horizontal read scaling, HA deployments.
 

@@ -91,56 +91,6 @@ impl RateLimiter {
     }
 }
 
-// ── multi-key auth ────────────────────────────────────────────────────────────
-
-/// Supports a list of valid API keys (comma-separated in API_KEYS env var).
-/// If the list is empty, auth is disabled (dev mode — all requests allowed).
-pub struct ApiKeys {
-    keys: Vec<String>,
-}
-
-impl ApiKeys {
-    pub fn new(keys: Vec<String>) -> Self {
-        Self { keys }
-    }
-
-    /// Load from `API_KEYS` env var (comma-separated).
-    /// Falls back to `MASTER_KEY` for backward compatibility.
-    /// If neither is set → auth disabled (dev mode).
-    pub fn from_env() -> Self {
-        let raw = std::env::var("API_KEYS")
-            .or_else(|_| std::env::var("MASTER_KEY"))
-            .unwrap_or_default();
-        let keys: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if keys.is_empty() {
-            tracing::warn!("API_KEYS not set — auth disabled (dev mode)");
-        } else {
-            tracing::info!("auth enabled: {} key(s) loaded", keys.len());
-        }
-        Self { keys }
-    }
-
-    /// Returns true if the token matches any registered key (constant-time per key).
-    pub fn is_valid(&self, token: &str) -> bool {
-        if self.keys.is_empty() { return true; } // dev mode — allow all
-        self.keys.iter().any(|k| {
-            k.len() == token.len()
-                && k.bytes()
-                    .zip(token.bytes())
-                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                    == 0
-        })
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        !self.keys.is_empty()
-    }
-}
-
 // ── master key ───────────────────────────────────────────────────────────────
 
 pub struct MasterKey {
@@ -148,6 +98,12 @@ pub struct MasterKey {
 }
 
 impl MasterKey {
+    /// Construct directly from an already-resolved key (or `None` to disable auth).
+    /// Mainly useful for tests; production code should use `from_env()`.
+    pub fn new(key: Option<String>) -> Self {
+        Self { key: key.filter(|k| !k.trim().is_empty()) }
+    }
+
     /// Load from MASTER_KEY env var.
     /// If unset or empty → auth disabled (dev mode, warns on startup).
     pub fn from_env() -> Self {

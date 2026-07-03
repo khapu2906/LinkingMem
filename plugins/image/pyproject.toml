@@ -2,7 +2,7 @@
 name = "LinkingMem-image-plugin"
 version = "0.1.0"
 description = "Image plugin for AI Graph Engine — store images locally, embed via Vision LLM"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
     "fastapi==0.115.0",
     "uvicorn[standard]==0.30.6",
@@ -12,10 +12,10 @@ dependencies = [
     # CPU-only torch — sufficient for local embedding
     "torch==2.4.1",
     "numpy==1.26.4",
-    # LLM providers for Vision captioning — install the one you use
-    "google-genai>=1.0.0",          # IMAGE_CAPTION_MODEL=google/... (default)
-    # "openai>=1.0.0",              # IMAGE_CAPTION_MODEL=openai/...
-    # "anthropic>=0.40.0",          # IMAGE_CAPTION_MODEL=anthropic/...
+    # CLIP image embedding (IMAGE_EMBED_BACKEND=clip)
+    "Pillow>=10.0",
+    # OpenAI-compatible LLM client for Vision captioning (IMAGE_EMBED_BACKEND=caption)
+    "openai>=1.0.0",
 ]
 
 [project.optional-dependencies]

@@ -156,11 +156,14 @@ pub async fn ingest_text(
                         .map_err(|e| ApiError::Internal(e.to_string()))?;
                     to_add.push((NodeInfo {
                         id:           new_id,
-                        external_id:  if str_id.is_empty() {
-                                          format!("{}:{}", ent_type, name)
-                                      } else {
-                                          str_id.clone()
-                                      },
+                        // NOTE: `str_id` (entity["id"]) is the LLM's own per-request
+                        // extraction key (e.g. "e1") — scoped only to resolving this
+                        // response's relations[].from/to below (see `id_map`). It is
+                        // NOT globally unique across separate /ingest/text calls, so
+                        // it must never be used as external_id directly (that caused
+                        // real external_id collisions across ingests — see
+                        // docs/plan/data-model-fields-and-foreign-keys.md).
+                        external_id:  format!("{}:{}", ent_type, name),
                         name:         name.clone(),
                         node_type:    ent_type.to_string(),
                         weight:       0.0,

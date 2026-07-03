@@ -275,37 +275,36 @@ mod scoring_tests {
 // ═══════════════════════════════════════════════════════════════
 
 mod auth_tests {
-    use ai_graph_engine::middleware::auth::{ApiKeys, RateLimiter, extract_key};
+    use ai_graph_engine::middleware::auth::{MasterKey, RateLimiter, extract_key};
     use axum::http::{HeaderMap, HeaderValue};
 
-    fn keys(list: &str) -> ApiKeys {
-        ApiKeys::new(list.split(',').map(|s| s.trim().to_string()).collect())
+    fn key(s: &str) -> MasterKey {
+        MasterKey::new(Some(s.to_string()))
     }
 
     #[test]
     fn valid_key_accepted() {
-        let k = keys("secret123,other");
+        let k = key("secret123");
         assert!(k.is_valid("secret123"));
-        assert!(k.is_valid("other"));
     }
 
     #[test]
     fn invalid_key_rejected() {
-        let k = keys("secret123");
+        let k = key("secret123");
         assert!(!k.is_valid("wrong"));
         assert!(!k.is_valid(""));
     }
 
     #[test]
-    fn auth_disabled_when_no_keys() {
-        let k = ApiKeys::new(vec![]);
+    fn auth_disabled_when_no_key() {
+        let k = MasterKey::new(None);
         assert!(!k.is_enabled());
         assert!(k.is_valid("anything"));
     }
 
     #[test]
     fn timing_safe_same_length_wrong_key() {
-        let k = keys("abcdef");
+        let k = key("abcdef");
         assert!(!k.is_valid("xxxxxx"));
     }
 

@@ -63,8 +63,10 @@ Use this when:
 git clone <repo>
 cd LinkingMem
 cp .env.example .env
-# Edit .env — set at minimum your LLM API key:
-#   GEMINI_API_KEY=your-key   (or OPENAI_API_KEY / ANTHROPIC_API_KEY)
+# Edit .env — set at minimum:
+#   OPENAI_API_KEY=your-key
+# OPENAI_BASE_URL defaults to api.openai.com; point it at Ollama/Gemini
+# compat/Groq/etc. to use a different provider (same key var name).
 ```
 
 ### 2. Seed initial data
@@ -175,7 +177,6 @@ Or put it in `.env` and use `--env-file`:
 ```env
 # .env
 PLUGIN_URL=http://my-plugin-server:8001
-LLM_PROVIDER=openai
 OPENAI_API_KEY=sk-...
 ```
 
@@ -280,23 +281,29 @@ See `.env.example` for the full list with descriptions.
 
 ### LLM / models (plugin side)
 
+The plugin uses a single OpenAI-compatible client (`plugins/text/llm.py`) —
+there is no `LLM_PROVIDER` switch. Point `OPENAI_BASE_URL` at any
+OpenAI-compatible endpoint to use a different provider.
+
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_PROVIDER` | `gemini` | `gemini` \| `openai` \| `anthropic` |
-| `EMBED_MODEL` | `all-MiniLM-L6-v2` | SentenceTransformers model name |
-| `EXTRACT_MODEL` | `gemini-2.5-flash-lite` | Model for entity extraction |
-| `GENERATE_MODEL` | `gemini-2.5-flash-lite` | Model for answer generation |
-| `GEMINI_API_KEY` | — | Required when `LLM_PROVIDER=gemini` |
-| `OPENAI_API_KEY` | — | Required when `LLM_PROVIDER=openai` |
-| `ANTHROPIC_API_KEY` | — | Required when `LLM_PROVIDER=anthropic` |
+| `OPENAI_API_KEY` | — | Required for `/extract` and `/generate` |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint. Examples: Ollama `http://localhost:11434/v1`, Gemini compat `https://generativelanguage.googleapis.com/v1beta/openai/`, Groq `https://api.groq.com/openai/v1` |
+| `EMBED_MODEL` | `all-MiniLM-L6-v2` | SentenceTransformers model name — also read by the image plugin when `IMAGE_EMBED_BACKEND=clip` (must be `clip-ViT-B-32` on both, see below) |
+| `EXTRACT_MODEL` | `gpt-4o-mini` | Model for entity extraction |
+| `GENERATE_MODEL` | `gpt-4o-mini` | Model for answer generation |
+| `IMAGE_EMBED_BACKEND` | `caption` | Image plugin mode: `caption` (Vision LLM captions the image, then text-embeds it) or `clip` (CLIP image encoder, no LLM call, 512-dim) |
+| `IMAGE_CAPTION_MODEL` | `$GENERATE_MODEL`, else `gpt-4o-mini` | Vision-capable model used in caption mode |
 
 ### Auth & rate limiting
 
 | Variable | Default | Description |
 |---|---|---|
-| `API_KEYS` | _(empty)_ | Comma-separated valid API keys. Empty = auth disabled |
+| `MASTER_KEY` | _(empty)_ | Single API key checked on every request. Empty = auth disabled |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Requests per minute per key |
 | `RATE_LIMIT_BURST` | `20` | Burst capacity (token bucket) |
+| `RATE_LIMIT_PUBLIC_PER_MINUTE` | `120` | Requests per minute per IP, unauthenticated routes |
+| `CORS_ALLOWED_ORIGINS` | _(empty = allow all)_ | Comma-separated allowed origins |
 
 ### Query tuning
 
@@ -391,8 +398,8 @@ them into the main graph immediately, or wait for the auto-merge threshold.
 
 ## Production Checklist
 
-- [ ] Set `API_KEYS` — do not leave auth disabled in production
-- [ ] Set LLM API key (`GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`)
+- [ ] Set `MASTER_KEY` — do not leave auth disabled in production
+- [ ] Set `OPENAI_API_KEY` (and `OPENAI_BASE_URL` if not using OpenAI directly)
 - [ ] Mount a persistent volume at `/data`
 - [ ] Take an initial backup of `data/` after ingest
 - [ ] Verify `GET /health` returns `status: ok`
@@ -469,7 +476,7 @@ docker compose logs engine
 docker compose logs plugins
 
 # Common errors:
-# "GEMINI_API_KEY not set"               → check .env
+# "OPENAI_API_KEY is not set"            → check .env
 # "No module named sentence_transformers" → rebuild image
 # OOM when loading model                  → increase container memory limit or use smaller model
 ```

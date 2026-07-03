@@ -10,7 +10,9 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from .auth import PLUGIN_AUTH_TOKEN
 from .embed import _EMBED_MODEL, EMBED_MODELS, warmup
@@ -35,6 +37,15 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="AI Graph Engine — Text Plugin", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    body = await request.body()
+    log.error("422 validation error on %s\nbody: %s\nerrors: %s",
+              request.url.path, body.decode(errors="replace"), exc.errors())
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
 
 app.include_router(embed_router)
 app.include_router(embed_image_router)

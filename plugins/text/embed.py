@@ -1,8 +1,8 @@
 """Embedding — lazy model loading and /embed endpoint.
 
 Built-in models (any sentence-transformers model name is accepted):
-  all-MiniLM-L6-v2       384-dim  English        fast, 22 MB (default)
-  BAAI/bge-small-en-v1.5 384-dim  English        high quality, small
+  all-MiniLM-L6-v2        384-dim  English        fast, 22 MB (default)
+  BAAI/bge-small-en-v1.5  384-dim  English        high quality, small
   thenlper/gte-small      384-dim  English        high quality, small
   BAAI/bge-m3            1024-dim  multilingual   best quality, large
 
@@ -36,19 +36,20 @@ router = APIRouter()
 # Model registry — add entries here when bundling new models.
 # ---------------------------------------------------------------------------
 EMBED_MODELS: dict[str, dict] = {
-    "all-MiniLM-L6-v2":       {"dim": 384,  "lang": "en",           "note": "default, fast, 22 MB"},
-    "BAAI/bge-small-en-v1.5": {"dim": 384,  "lang": "en",           "note": "high quality, small"},
-    "thenlper/gte-small":      {"dim": 384,  "lang": "en",           "note": "high quality, small"},
-    "BAAI/bge-m3":             {"dim": 1024, "lang": "multilingual", "note": "best quality, large"},
+    "all-MiniLM-L6-v2": {"dim": 384, "lang": "en", "note": "default, fast, 22 MB"},
+    "BAAI/bge-small-en-v1.5": {"dim": 384, "lang": "en", "note": "high quality, small"},
+    "thenlper/gte-small": {"dim": 384, "lang": "en", "note": "high quality, small"},
+    "BAAI/bge-m3": {"dim": 1024, "lang": "multilingual", "note": "best quality, large"},
+    "clip-ViT-B-32": {"dim": 512, "lang": "en", "note": "CLIP text encoder — set this when the image plugin runs in CLIP mode, so text and image queries share the same vector space"},
 }
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-_EMBED_MODEL       = os.getenv("EMBED_MODEL",           "all-MiniLM-L6-v2")
-_EMBED_BACKEND     = os.getenv("EMBED_BACKEND",         "torch")   # "torch" | "onnx"
-_BATCH_SIZE        = int(os.getenv("EMBED_BATCH_SIZE",  "32"))
-_MAX_CONCURRENCY   = int(os.getenv("EMBED_MAX_CONCURRENCY", "4"))
+_EMBED_MODEL = os.getenv("EMBED_MODEL", "all-MiniLM-L6-v2")
+_EMBED_BACKEND = os.getenv("EMBED_BACKEND", "torch")  # "torch" | "onnx"
+_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "32"))
+_MAX_CONCURRENCY = int(os.getenv("EMBED_MAX_CONCURRENCY", "4"))
 
 # Semaphore prevents CPU spike when N requests arrive simultaneously.
 # Encode is CPU-bound; saturating all cores degrades latency for everyone.
@@ -57,7 +58,7 @@ _encode_sem = asyncio.Semaphore(_MAX_CONCURRENCY)
 # ---------------------------------------------------------------------------
 # Lazy model loading (thread-safe double-checked locking)
 # ---------------------------------------------------------------------------
-_embedder      = None
+_embedder = None
 _embedder_lock = threading.Lock()
 
 
@@ -67,6 +68,7 @@ def get_embedder():
         with _embedder_lock:
             if _embedder is None:
                 from sentence_transformers import SentenceTransformer
+
                 kwargs: dict = {}
                 if _EMBED_BACKEND == "onnx":
                     # Requires: pip install optimum[onnxruntime]
@@ -95,6 +97,7 @@ def warmup() -> None:
 # ---------------------------------------------------------------------------
 # Endpoint
 # ---------------------------------------------------------------------------
+
 
 @router.post("/embed/text", response_model=EmbedResponse)
 async def embed_text(req: EmbedRequest, _: None = Depends(verify_auth)):

@@ -18,6 +18,7 @@ Phân tích cấu trúc dữ liệu hiện tại: schema các trường, khoá n
 | `full_context` | `String` | Mô tả đầy đủ — truyền vào LLM khi sinh câu trả lời |
 | `embed_context` | `Option<String>` | Text rút gọn cho HNSW embedding; fallback về `full_context` → `name` nếu thiếu |
 | `external_id` | `String` | ID ổn định công khai — user-provided hoặc tự sinh `"{node_type}:{name}"`. Không bao giờ thay đổi qua các lần merge. Rỗng với nodes từ snapshot cũ (pre-v0.2.0). |
+| `image_url` | `Option<String>` | URL hoặc base64 data-URI. Khi có, node được coi là image node — ingest gọi `/embed/image` thay vì `/embed/text` (v0.3.0). |
 
 ### Edge (`EdgeInfo`)
 
@@ -48,8 +49,9 @@ node_id (u32) = [instance_id: 8 bit] | [local_counter: 24 bit]
 ### external_id (stable)
 
 `external_id` được set tại ingest và không bao giờ thay đổi:
-- `/ingest/text`: lấy từ `entity.id` trong LLM extraction payload; fallback về `"{node_type}:{name}"` nếu rỗng.
-- `/ingest/json`: lấy từ `entity.id`; fallback tương tự.
+- `/ingest/text`: lấy từ `entity.id` trong LLM extraction payload; fallback về `"{node_type}:{name}"` nếu rỗng (`core/src/api/handlers/ingest.rs`).
+- `/ingest/json`: lấy trực tiếp từ `entity.id` (`str_id = e["id"].as_str().unwrap_or("")`) — **không có fallback**. Nếu `id` rỗng hoặc thiếu, `external_id` trở thành `""` và node không được index trong `external_id_index`, giống như node từ snapshot cũ. Khác với `/ingest/text` ở điểm này.
+- `/import/graph` (`/import/graph/upload`): luôn tự sinh `external_id = "{node_type}:{name}"` bất kể node gốc có `external_id` gì — xem §6 "ExportNode" bên dưới.
 - Nodes từ snapshot cũ có `external_id = ""` và không được index.
 
 `CsrGraph` build in-memory `external_id_index: HashMap<String, u32>` trong `build()` và expose qua `get_by_external_id()`.
@@ -134,7 +136,37 @@ Tất cả metadata edge được lưu dưới dạng parallel arrays, indexed t
 
 ---
 
-## 5. Tóm tắt
+## 5. ExportNode (`/export/graph`, `/import/graph*`)
+
+Format dùng để export/import toàn bộ graph (`core/src/api/dto/export.rs`).
+Khác với `NodeInfo`/`EdgeInfo` — dùng **tên** thay vì numeric ID để file
+export tự chứa (self-contained) và import được vào instance mới.
+
+| Trường | Kiểu | Ghi chú |
+|--------|------|---------|
+| `name` | `String` | Khớp `NodeInfo.name` — dùng làm khoá tham chiếu trong `ExportEdge.from`/`to` |
+| `node_type` | `String` | |
+| `props` | `serde_json::Value` | |
+| `full_context` | `String` | Bỏ qua khi rỗng lúc serialize (`skip_serializing_if`) |
+| `embed_context` | `Option<String>` | |
+| `image_url` | `Option<String>` | |
+
+**Không có `id` hay `external_id`.** Khi import (`apply_import()` trong
+`core/src/api/handlers/export.rs`), mỗi node mới luôn được gán
+`external_id = "{node_type}:{name}"` bất kể `external_id` gốc là gì —
+nghĩa là một `external_id` do người dùng đặt tại ingest time (khác định
+dạng `"{node_type}:{name}"`) **sẽ bị mất** qua một vòng export → import.
+Đây là gap chưa được document trước đây, nên bổ sung vào §4 Gaps nếu cần
+xử lý (ví dụ: thêm `external_id` vào `ExportNode` và ưu tiên nó khi có mặt
+lúc import).
+
+Node trùng `name` với node đã tồn tại bị bỏ qua lặng lẽ (không merge, không
+lỗi) — khác với entity resolution dựa trên embedding similarity ở ingest
+thường (§1, §4.2).
+
+---
+
+## 6. Tóm tắt
 
 | Khía cạnh | Trạng thái hiện tại |
 |-----------|---------------------|

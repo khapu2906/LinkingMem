@@ -38,6 +38,7 @@ impl Default for ScoringWeights {
 // ─── query options ───────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QueryOptions {
     /// top-k seed nodes from HNSW
     pub hnsw_k: usize,
@@ -85,6 +86,8 @@ pub struct ScoredNode {
     pub hop:          u8,
     /// true = found directly by HNSW; false = reached via BFS expansion
     pub is_seed:      bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url:    Option<String>,
 }
 
 /// A directed edge between two nodes in the result subgraph.
@@ -362,6 +365,7 @@ impl QueryEngine {
             id: n.id, name: n.name.clone(), node_type: n.node_type.clone(),
             props: n.props.clone(), full_context: n.full_context.clone(),
             score: n.weight, vector_sim: 0.0, hop: 0, is_seed: false,
+            image_url: n.image_url.clone(),
         }).collect();
 
         let id_to_name: HashMap<u32, &str> =
@@ -639,7 +643,10 @@ impl QueryEngine {
             } else {
                 path_weight / (*hop as f32 + 1.0)
             };
-            let score = w.alpha * vsim + w.beta * proximity + w.gamma * node.weight;
+            let score = {
+                let s = w.alpha * vsim + w.beta * proximity + w.gamma * node.weight;
+                if s.is_finite() { s } else { 0.0 }
+            };
 
             Some(ScoredNode {
                 id:           node.id,
@@ -651,6 +658,7 @@ impl QueryEngine {
                 vector_sim:   vsim,
                 hop:          *hop,
                 is_seed:      seed_set.contains(node_id),
+                image_url:    node.image_url.clone(),
             })
         }).collect()
     }
