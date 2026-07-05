@@ -33,3 +33,10 @@ features:
   - title: Bring Your Own Plugin
     details: The engine speaks a plain HTTP/Unix-socket plugin interface — swap in a custom embed/extract/generate server in any language.
 ---
+
+<div align="center" style="margin-top: 2rem">
+  <a href="https://www.producthunt.com/products/linkingmem-graph-native-rag-engine?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-linkingmem-v0-3-0" target="_blank" rel="noopener noreferrer">
+    <img alt="LinkingMem - v0.3.0 - LinkingMem — Graph-native RAG Engine | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1187174&theme=light&t=1783231526996">
+  </a>
+</div>
+
