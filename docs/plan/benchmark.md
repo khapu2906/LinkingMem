@@ -9,7 +9,7 @@ LinkingMem is measured at three levels; each answers a different question.
 |---|---|---|
 | 1. Engine (`linkingmem-core`) | Fast, correct, durable? | `cargo bench` (micro) + `recall` binary (ANN) |
 | 2. Hybrid retrieval | Does graph expansion beat vector-only retrieval? | multi-hop QA eval (Phase 3+, via Python binding) |
-| 3. Memory (`linkingmem-sdk`) | Does an agent remember, update and forget correctly? | LoCoMo, LongMemEval (Phase 4+) |
+| 3. Agent memory (`linkingmem-agent`) | Does an agent remember, update and forget correctly? | LoCoMo, LongMemEval (Phase 4+) |
 
 ## 1. Engine
 
@@ -51,7 +51,7 @@ LinkingMem is measured at three levels; each answers a different question.
 - Datasets: HotpotQA, 2WikiMultiHopQA, MuSiQue, MultiHop-RAG.
 - Also: end-to-end latency and **context tokens** sent to the LLM.
 
-## 3. Memory SDK
+## 3. Agent memory SDK (`linkingmem-agent`)
 - **LoCoMo** — very long multi-session conversations; single-hop, multi-hop, temporal, open-domain questions. Mem0 / Zep report on it.
 - **LongMemEval** — information extraction, multi-session reasoning, temporal reasoning, **knowledge updates**, **abstention**.
 - Metrics: answer accuracy (LLM-as-judge; F1/BLEU for LoCoMo), add/recall latency, tokens per query, LLM cost of extraction/consolidation, memory growth.

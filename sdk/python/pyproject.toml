@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "linkingmem-agent"
+version = "0.1.0"
+description = "Long-term memory for AI agents on LinkingMem — remember, recall, forget; embedded, no server"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["linkingmem>=0.1,<0.2"]
+keywords = ["ai agent", "memory", "llm", "rag", "vector database", "graph"]
+
+[project.optional-dependencies]
+local = ["sentence-transformers>=3"]
+openai = ["openai>=1.40"]
+voyage = ["voyageai>=0.3"]
+test = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/linkingmem_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

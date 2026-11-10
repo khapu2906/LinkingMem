@@ -92,6 +92,27 @@ jobs:
           maturin develop --release
           pytest -q
 
+  agent-sdk:
+    name: Agent SDK (linkingmem-agent)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build linkingmem + test linkingmem-agent
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install maturin pytest
+          (cd crates/linkingmem-py && maturin develop --release)
+          pip install -e 'sdk/python[test]'
+          pytest -q sdk/python
+
   python:
     name: Python tests
     runs-on: ubuntu-latest

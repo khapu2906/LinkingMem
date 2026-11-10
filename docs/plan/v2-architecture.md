@@ -6,19 +6,36 @@
 ## 1. Direction
 
 v1 is a server-centric graph-RAG system (axum server + Python plugins + Gemini).
-v2 splits it into two independent products:
+v2 splits it into **two SDKs** on top of one engine:
 
 | Layer | Name | What it is |
 |---|---|---|
-| Storage | **`linkingmem-core`** | Embedded vector + graph database — "SQLite for vector + graph". In-process library, single file, ACID, no server, no model. |
-| Memory | **`linkingmem-sdk`** | AI-agent memory management built on core: remember / recall / forget / consolidate, pluggable embedder + LLM, scopes, decay. |
+| Engine | **`linkingmem-core`** (Rust) | Embedded vector + graph database — "SQLite for vector + graph". In-process library, single file, ACID, no server, **no model**. |
+| SDK 1 — database | **`linkingmem`** (Python, Node.js) | Thin bindings over core, used like `sqlite3`: nodes, edges, vectors, props, search, BFS, filters, transactions. Callers bring their own vectors. |
+| SDK 2 — agent memory | **`linkingmem-agent`** (Python, Node.js) | AI-agent memory built on SDK 1: remember / recall / forget / consolidate, scopes, pluggable embedder + LLM, dedup, decay. |
 | (optional) | `linkingmem-server` | Thin axum wrapper over core, for people who want v1-style HTTP access. |
+
+### Package names (all verified free on 2026-11-10 — register before first release)
+
+| | Python (PyPI) | Node.js (npm) | Rust (crates.io) |
+|---|---|---|---|
+| Engine | — | — | `linkingmem-core` |
+| SDK 1 — database | `linkingmem` | `linkingmem` (+ `@linkingmem/core`) | — |
+| SDK 2 — agent memory | `linkingmem-agent` → `import linkingmem_agent` | `@linkingmem/agent` (+ `linkingmem-agent`) | — |
+
+`linkingmem` already says "memory", so the agent SDK is `-agent`, not `-memory`.
+`tether` was considered but is taken on npm.
 
 ```
 ┌──────────────────────────────────────────────┐
-│  linkingmem-sdk  (Python first, TS later)    │
+│  linkingmem-agent  (Python first, Node later)│
 │  remember · recall · forget · consolidate    │
 │  Embedder / LLM protocols, scopes, decay     │
+└──────────────────────┬───────────────────────┘
+                       │ uses
+┌──────────────────────▼───────────────────────┐
+│  linkingmem  (Python / Node bindings)        │
+│  open · read/write tx · search · bfs · filter│
 └──────────────────────┬───────────────────────┘
                        │ PyO3 / napi-rs / C ABI
 ┌──────────────────────▼───────────────────────┐
@@ -32,7 +49,8 @@ v2 splits it into two independent products:
 
 **The engine knows nothing about models.** Callers pass vectors in; the engine
 never calls an embedder or an LLM. Everything with "memory" semantics —
-importance, decay, dedup, summarisation, entity resolution — lives in the SDK.
+importance, decay, dedup, summarisation, entity resolution — lives in
+`linkingmem-agent`. SDK 1 (`linkingmem`) never embeds either.
 
 `linkingmem-core` must not depend on `tokio`, `axum`, `reqwest`, `hyper`, or
 any HTTP / async runtime.
@@ -44,12 +62,12 @@ Cargo.toml                    # [workspace]
 crates/
   linkingmem-core/            # embedded engine (lib)
   linkingmem-server/          # axum wrapper (bin) — v1 api/, middleware/, metrics
-  linkingmem-py/              # PyO3 bindings → `linkingmem` wheel (maturin)
-  linkingmem-node/            # napi-rs bindings (later)
+  linkingmem-py/              # SDK 1, Python: PyO3 → `linkingmem` wheel (maturin)
+  linkingmem-node/            # SDK 1, Node.js: napi-rs → `linkingmem` npm (later)
   linkingmem-capi/            # C ABI (later)
 sdk/
-  python/linkingmem_sdk/      # memory layer
-  typescript/                 # later
+  python/                     # SDK 2, Python: `linkingmem-agent` (pure Python)
+  node/                       # SDK 2, Node.js: `@linkingmem/agent` (later)
 core/                         # v1 — frozen, kept building until server is ported
 plugins/                      # v1 — becomes SDK embedder/LLM adapters
 ```
@@ -134,7 +152,7 @@ Operations: `put/get/update/delete` node & edge, `neighbors`, `bfs`,
 | `entity_resolution.rs`, `plugin.rs`, multihop | **Move to SDK.** |
 | `api/`, `middleware/`, `metrics.rs`, `cache.rs`, `config.rs` | **Move to `linkingmem-server`.** |
 
-## 4. `linkingmem-sdk`
+## 4. `linkingmem-agent` (SDK 2)
 
 ### 4.1 Responsibilities
 
@@ -162,9 +180,9 @@ Operations: `put/get/update/delete` node & edge, `neighbors`, `bfs`,
 ### 4.3 API sketch (Python)
 
 ```python
-from linkingmem_sdk import Memory
-from linkingmem_sdk.embedders import SentenceTransformerEmbedder
-from linkingmem_sdk.llms import AnthropicLLM
+from linkingmem_agent import Memory
+from linkingmem_agent.embedders import SentenceTransformerEmbedder
+from linkingmem_agent.llms import AnthropicLLM     # Phase 5
 
 mem = Memory("agent.lmem",
              embedder=SentenceTransformerEmbedder("BAAI/bge-m3"),
@@ -189,10 +207,12 @@ mem.consolidate(scope={"user_id": "u1"})
 | **2b — Vector perf** ✅ | Property index + filter planner, persisted HNSW. | 1%-filtered QPS ≥ 10× baseline ✅ (~350×); reopen without rebuild ✅ (17 s → 0.13 s). |
 | *backlog* | Parallel bulk HNSW build, edge vectors, in-memory filter columns for non-selective filters. | |
 | **3 — Python binding** ✅ | `linkingmem` wheel via maturin (PyO3 0.30, abi3 ≥ 3.11). | `maturin develop` + pytest green on macOS; CI builds on Linux + macOS. |
-| **4 — SDK MVP** | `remember / recall / forget`, scopes, embedder protocol, dedup. | End-to-end example agent; LoCoMo-style eval baseline. |
-| **5 — SDK lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4 baseline. |
+| **4 — Agent SDK MVP** ✅ | `linkingmem-agent` (Python): `remember / recall / forget`, scopes, embedder protocol (local default + OpenAI/Voyage adapters), dedup, entity links, session chains. | Example agent ✅ (real local model); 14 tests without model downloads ✅. LoCoMo baseline → 4b. |
+| **4b — Eval baseline** | LoCoMo / LongMemEval harness (needs an LLM for answering + judging). | Baseline numbers in benchmark.md. |
+| **5 — Agent lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4b baseline. |
 | **6 — Server port** | `linkingmem-server` on core; v1 `core/` retired. | v1 integration tests pass against new server. |
-| **7 — More bindings** | Node (napi-rs), C ABI. | |
+| **7 — Node.js** | SDK 1 `linkingmem` via napi-rs (prebuilt binaries), then SDK 2 `@linkingmem/agent` in TypeScript. | Same test matrix as Python. |
+| **8 — C ABI** | `linkingmem-capi` for Go / Swift / Java. | |
 
 ### Phase 1 notes (shipped)
 
@@ -264,8 +284,29 @@ mem.consolidate(scope={"user_id": "u1"})
 - Overhead (20k × 128, Python loop): 75 µs/query unfiltered, 35 µs with a 1 % indexed
   filter, ingest ≈ 4.1k nodes/s.
 
+### Phase 4 notes (shipped)
+
+- Package `sdk/python` → `linkingmem-agent` (pure Python, depends on `linkingmem`).
+  Extras: `[local]` SentenceTransformers (default embedder, `all-MiniLM-L6-v2`),
+  `[openai]`, `[voyage]`; any object with `name`/`dim`/`embed()` works
+  (`embed_query()` optional).
+- `Memory(path | db=, embedder, user_id=, agent_id=, session_id=, ...)`:
+  `remember` / `remember_many` (one embedding batch, one transaction), `recall`
+  (`k`, `seed_k`, `hops`, `kinds`, `where`, `min_score`, `scoring`), `context()` for
+  prompts, `get` / `list` / `count` / `update` (re-embeds) / `forget` (id, `older_than`,
+  `before`, `where`, `all=True`) / `clear`, `scoped(...)` views.
+- Scope rules: writes store user/agent/session; reads filter by user + agent and by
+  session only when passed explicitly. Entities are per owner scope, so graph links
+  never bridge users.
+- Dedup: normalised-text hash (indexed) + cosine ≥ 0.95 against the scope, plus
+  intra-batch; duplicates merge importance (max) and metadata.
+- Recall expands only through `mentions` (memory → entity → memory = 1 memory hop);
+  session `next` chains keep time order and are repaired on forget. Score = hybrid
+  relevance + 0.1·recency (30-day half-life) + 0.1·importance.
+- The embedder name + dim are stored in a config node; mismatches raise
+  `EmbedderMismatchError`.
+
 ## 6. Open questions
 
-- "teher" — product/system the SDK must integrate with? (affects SDK API shape)
 - Vectors inside redb (current) vs sidecar mmap file — snapshot load is already 0.13 s at 50k; revisit at ≥ 1M.
-- Licensing / naming of the new crates and PyPI package.
+- Licensing of the new crates / packages (names decided — see §1).
