@@ -234,6 +234,7 @@ fn cached_traversal_matches_tables_under_random_workload() {
             Options {
                 graph_cache: true,
                 merge_min_ops: 7,
+                ..Options::default()
             },
         )
         .unwrap();
@@ -308,6 +309,7 @@ fn concurrent_readers_and_writer_stay_consistent() {
             Options {
                 graph_cache: true,
                 merge_min_ops: 5,
+                ..Options::default()
             },
         )
         .unwrap(),

@@ -1,0 +1,15 @@
+[package]
+name = "linkingmem-bench"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "recall"
+path = "src/recall.rs"
+
+[dependencies]
+linkingmem-core = { path = "../linkingmem-core" }
+tempfile = "3"

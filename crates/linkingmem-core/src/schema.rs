@@ -9,6 +9,8 @@
 //! | `adj_in`     | (to, edge_id)       | (from, label, weight) |
 //! | `node_keys`  | key                 | node_id      |
 //! | `node_label` | (label, node_id)    | ()           |
+//! | `spaces`     | name                | SpaceRecord  |
+//! | `vectors`    | (space_id, node_id) | f32 LE bytes |
 
 use crate::error::{Error, Result};
 use crate::value::Props;
@@ -28,18 +30,29 @@ pub const ADJ_IN: TableDefinition<(u64, u64), AdjValue> = TableDefinition::new("
 pub const NODE_KEYS: TableDefinition<&str, u64> = TableDefinition::new("node_keys");
 pub const NODE_LABEL: TableDefinition<(&str, u64), ()> = TableDefinition::new("node_label");
 
+pub const SPACES: TableDefinition<&str, &[u8]> = TableDefinition::new("spaces");
+pub const VECTORS: TableDefinition<(u32, u64), &[u8]> = TableDefinition::new("vectors");
+
 pub const META_FORMAT: &str = "format_version";
 pub const META_NEXT_NODE: &str = "next_node_id";
 pub const META_NEXT_EDGE: &str = "next_edge_id";
-/// Bumped on every commit that changes edges; ties the in-memory graph
-/// cache to a specific database snapshot.
-pub const META_GRAPH_GEN: &str = "graph_gen";
+pub const META_NEXT_SPACE: &str = "next_space_id";
+/// Bumped on every commit that changes edges or vectors; ties the in-memory
+/// graph view and vector indexes to a specific database snapshot.
+pub const META_COMMIT_GEN: &str = "commit_gen";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NodeRecord {
     pub label: String,
     pub key: Option<String>,
     pub props: Props,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaceRecord {
+    pub id: u32,
+    pub dim: u32,
+    pub metric: crate::vector::Metric,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -19,6 +19,18 @@ pub enum Error {
     #[error("encode error: {0}")]
     Encode(String),
 
+    #[error("vector space '{0}' not found")]
+    SpaceNotFound(String),
+
+    #[error("vector space '{0}' already exists with a different dim/metric")]
+    SpaceConflict(String),
+
+    #[error("vector has {got} dimensions, space expects {expected}")]
+    DimensionMismatch { expected: usize, got: usize },
+
+    #[error("invalid vector: {0}")]
+    InvalidVector(&'static str),
+
     #[error("unsupported file format version {found} (this build supports {supported})")]
     FormatVersion { found: u64, supported: u64 },
 }

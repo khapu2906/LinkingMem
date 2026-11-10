@@ -185,7 +185,8 @@ mem.consolidate(scope={"user_id": "u1"})
 |---|---|---|
 | **0 — Scaffold** ✅ | Cargo workspace; `crates/linkingmem-core` with redb, data model, put/get/delete, transactions. v1 `core/` still builds. | Unit tests: CRUD, crash-recovery, reopen. |
 | **1 — Graph** ✅ | Adjacency in redb, CSR snapshot + delta, `neighbors`, `bfs`, external_id upsert. | Port v1 `test_graph.rs`; traversal bench ≥ v1. |
-| **2 — Vector** | Vector spaces, mmap store, mutable HNSW w/ delete, filtered search, hybrid search + scoring. | Recall@10 ≥ 0.95 on bench; port `test_scoring.rs`. |
+| **2 — Vector** ✅ | Vector spaces, mutable HNSW w/ delete, filtered search, hybrid search + scoring. | Recall@10 ≥ 0.95 on bench ✅ (0.994 @ ef=32, 50k×128). |
+| **2b — Vector perf** | Property index + filter planner, persisted HNSW, parallel bulk build, edge vectors. | 1%-filtered QPS ≥ 10× baseline; reopen without rebuild. |
 | **3 — Python binding** | `linkingmem` wheel via maturin (PyO3). | `pip install` + quickstart works on macOS/Linux. |
 | **4 — SDK MVP** | `remember / recall / forget`, scopes, embedder protocol, dedup. | End-to-end example agent; LoCoMo-style eval baseline. |
 | **5 — SDK lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4 baseline. |
@@ -207,9 +208,28 @@ mem.consolidate(scope={"user_id": "u1"})
   (2 hops: 89 µs vs 308 µs; 3 hops: 192 µs vs 689 µs).
 - Degree-based node weight (v1 `γ` term) moves to Phase 2 with scoring.
 
+### Phase 2 notes (shipped)
+
+- Spaces: `create_space(name, dim, Metric::{Cosine,Dot,L2})`; vectors stored in redb
+  (`vectors` table, single file). Cosine vectors normalised on write; NaN/zero rejected.
+- Index: in-house pure-Rust HNSW (heuristic neighbour selection), one per space, built at
+  open and updated on every commit. **Decision: in-house over `usearch`** — no C++ toolchain,
+  clean wheels/WASM later, and MVCC visibility needs slot-level control.
+- Snapshot isolation for vectors: each slot has `[ins_gen, del_gen)`; index changes are
+  applied *before* the storage commit tagged with the new `commit_gen` (invisible to all
+  existing readers) and undone if the commit fails. Updates append + retire; deletes retire;
+  compaction rebuilds from live slots when retired > max(1000, 25%).
+- Search: `ReadTx::search(SearchQuery)` with `Filter` (label / eq / in / range / exists /
+  and / or / not); exact brute force for small spaces or when filtered graph search cannot
+  fill k.
+- Hybrid: `ReadTx::hybrid_search(HybridQuery)` = search → BFS → `α·sim + β·proximity +
+  γ·node_weight` (v1 presets). Filter applies to expanded nodes too (scope isolation).
+  `node_weight = deg/(deg+8)` replaces v1's `deg/max_deg` (no global max needed).
+- Not yet: edge vectors (v1 edge HNSW), `WriteTx::search` over uncommitted vectors.
+- Benchmarks and findings: [benchmark.md](./benchmark.md).
+
 ## 6. Open questions
 
 - "teher" — product/system the SDK must integrate with? (affects SDK API shape)
-- Vectors inside redb vs sidecar mmap file (single-file purity vs ANN speed).
-- HNSW: `usearch` dependency vs in-house implementation.
+- Vectors inside redb (current) vs sidecar mmap file — revisit with persisted HNSW in 2b.
 - Licensing / naming of the new crates and PyPI package.

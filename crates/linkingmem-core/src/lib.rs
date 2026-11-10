@@ -21,14 +21,20 @@
 
 mod db;
 mod error;
+mod filter;
 mod graph;
 mod model;
 mod schema;
+mod search;
 mod value;
+mod vector;
 
 pub use db::{LinkDb, Options, ReadTx, WriteTx};
 pub use error::{Error, Result};
+pub use filter::Filter;
 pub use graph::{Traversal, Visit};
 pub use model::{Direction, Edge, EdgeId, Node, NodeId};
 pub use schema::FORMAT_VERSION;
+pub use search::{Hit, HybridQuery, Scored, Scoring, SearchQuery};
 pub use value::{Props, Value};
+pub use vector::{Metric, SpaceInfo};

@@ -1,0 +1,135 @@
+# LinkingMem v2 — Benchmark & Evaluation Plan
+
+> Status: **living document** · started 2026-11-10
+> Companion to [v2-architecture.md](./v2-architecture.md).
+
+LinkingMem is measured at three levels; each answers a different question.
+
+| Level | Question | Harness |
+|---|---|---|
+| 1. Engine (`linkingmem-core`) | Fast, correct, durable? | `cargo bench` (micro) + `recall` binary (ANN) |
+| 2. Hybrid retrieval | Does graph expansion beat vector-only retrieval? | multi-hop QA eval (Phase 3+, via Python binding) |
+| 3. Memory (`linkingmem-sdk`) | Does an agent remember, update and forget correctly? | LoCoMo, LongMemEval (Phase 4+) |
+
+## 1. Engine
+
+### 1a. Vector (ANN)
+
+**Metrics**
+- Recall@k vs QPS **curve** over `ef` (never a single point); ground truth = exact brute force.
+- Latency p50 / p99, single-thread and multi-thread.
+- Ingest throughput, reopen time (index rebuild), file size, RAM.
+- **Filtered search** at 50% / 10% / 1% selectivity — the memory use case always filters by scope (`user_id`).
+- **Streaming churn**: recall after deleting X% and inserting X% (memory forgets constantly).
+
+**Datasets**
+| Dataset | Dim | Metric | Why |
+|---|---|---|---|
+| Synthetic Gaussian mixture | any | cosine | quick, no download; `--noise` controls difficulty |
+| SIFT1M | 128 | L2 | comparability with ann-benchmarks |
+| GloVe-100 | 100 | angular | text-like, hard |
+| GIST1M | 960 | L2 | high-dim stress |
+| dbpedia-openai-1M / Cohere Wikipedia | 1536 / 768 | cosine | real LLM embeddings |
+| big-ann-benchmarks filtered & streaming tracks | — | — | standard filtered / churn workloads |
+
+**Reference tools**: ann-benchmarks, VectorDBBench, big-ann-benchmarks.
+
+### 1b. Graph
+- k-hop BFS throughput/latency (1–3 hops), label-filtered traversal.
+- Mixed read/write: traversal latency while the delta grows; merge cost.
+- Degree distribution matters: random graphs vs **power-law** (SNAP LiveJournal, Pokec, Twitter).
+- Standard workloads: LDBC SNB Interactive, LDBC Graphalytics (BFS).
+
+### 1c. Embedded-DB properties
+- Write throughput: single-op vs batched, at equal durability (fsync) settings.
+- Crash safety: kill -9 mid-commit → reopen → no committed data lost, no corruption (fuzzed).
+- Cold open time; reader/writer contention; file size after deletes + `compact()`.
+
+## 2. Hybrid retrieval
+- Recall@k, nDCG@10, MRR on gold documents / nodes.
+- **Ablations**: vector-only vs vector+1-hop vs vector+2-hop; α/β/γ presets.
+- Datasets: HotpotQA, 2WikiMultiHopQA, MuSiQue, MultiHop-RAG.
+- Also: end-to-end latency and **context tokens** sent to the LLM.
+
+## 3. Memory SDK
+- **LoCoMo** — very long multi-session conversations; single-hop, multi-hop, temporal, open-domain questions. Mem0 / Zep report on it.
+- **LongMemEval** — information extraction, multi-session reasoning, temporal reasoning, **knowledge updates**, **abstention**.
+- Metrics: answer accuracy (LLM-as-judge; F1/BLEU for LoCoMo), add/recall latency, tokens per query, LLM cost of extraction/consolidation, memory growth.
+- Baselines: full-context (accuracy ceiling), vector-only RAG, Mem0, Zep/Graphiti, Letta.
+
+## Methodology rules
+1. Pin hardware + versions in every report; distinguish warm vs cold cache.
+2. Compare at **equal recall** (speed) and **equal durability** (writes).
+3. Embedded peers: sqlite-vec, LanceDB, Chroma, Qdrant local mode; hnswlib / FAISS as ANN upper bound; SQLite recursive CTE / DuckDB for graph; LinkingMem v1.
+4. Repeat runs, report distributions.
+5. Commit scripts + dataset versions so results are reproducible.
+
+## Harness layout
+
+```
+crates/linkingmem-core/benches/   # criterion micro-benches (traversal.rs)
+crates/linkingmem-bench/          # `recall` binary: end-to-end ANN through LinkDb
+bench/ann/   (Phase 3)            # Python harness via binding, peer comparisons
+bench/eval/  (Phase 4–5)          # SDK on LoCoMo / LongMemEval, hybrid ablations
+```
+
+### Running
+
+```bash
+# micro: graph traversal (cached CSR vs on-disk tables)
+cargo bench -p linkingmem-core --bench traversal
+
+# ANN: synthetic
+cargo run --release -p linkingmem-bench --bin recall -- --n 50000 --dim 128
+
+# ANN: SIFT1M (fvecs from http://corpus-texmex.irisa.fr/)
+cargo run --release -p linkingmem-bench --bin recall -- \
+    --base sift_base.fvecs --query sift_query.fvecs --metric l2 --n 1000000
+
+# flags: --k --ef 16,32,64 --selectivity 0.5,0.1,0.01 --churn 0.3
+#        --m 16 --ef-construction 200 --batch 10000 --noise 1.0
+```
+
+## Results log
+
+### 2026-11-10 — Phase 2 baseline (Apple Silicon laptop, external SSD)
+
+`recall --n 50000 --dim 128 --queries 200` · synthetic, 256 clusters, σ=1 · cosine · m=16, efC=200 · single-thread, end-to-end through `LinkDb` (redb snapshot + filter + index).
+
+**Build**
+| metric | value |
+|---|---|
+| ingest (nodes + vectors + index) | 16.8 s (≈3.0k vec/s) |
+| reopen (index rebuild) | 17.0 s |
+| file size | 67.4 MB |
+
+**Recall vs QPS**
+| ef | recall@10 | QPS | p50 | p99 |
+|---|---|---|---|---|
+| 16 | 0.952 | 21.2k | 44 µs | 117 µs |
+| 32 | 0.994 | 15.3k | 64 µs | 104 µs |
+| 64 | 0.9995 | 9.7k | 101 µs | 245 µs |
+| 128 | 1.000 | 5.2k | 182 µs | 354 µs |
+
+**Filtered (ef=128)**
+| selectivity | recall@10 | QPS | p50 | p99 |
+|---|---|---|---|---|
+| 50% | 1.000 | 1.35k | 0.7 ms | 2.7 ms |
+| 10% | 1.000 | 269 | 3.7 ms | 4.9 ms |
+| 1% | 1.000 | 41 | 23.9 ms | 38.6 ms |
+
+**After 30% churn** (15k deletes + 15k inserts, compaction triggered): recall unchanged (0.964 @ ef=16, 0.9995 @ ef=64), QPS unchanged.
+
+Graph micro-bench (Phase 1): cached BFS 3–3.5× faster than on-disk tables (2 hops: 89 µs vs 308 µs, 20k nodes / 100k edges).
+
+### Findings → next optimisations
+
+1. **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter
+   decodes the node record from redb, and selective filters fall back to brute force over
+   *all* slots. Fix (Phase 2b): secondary property index (start with equality on scope keys
+   like `user_id`) + a query planner: *pre-filter* (index → candidate set → exact scan)
+   when selective, in-graph filtering otherwise.
+2. **Ingest / reopen ≈ 3k vec/s** at 128-d, efC=200 (HNSW insert dominates). Fix: persist
+   the HNSW graph (no rebuild on open), parallel bulk build, lower default efC for small spaces.
+3. Unfiltered recall/QPS curve is healthy and stable under churn — no action needed before
+   peer comparison.

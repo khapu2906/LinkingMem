@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/linkingmem-core"]
+members = [ "crates/linkingmem-bench","crates/linkingmem-core"]
 # v1 engine keeps its own lockfile/build until the server is ported (Phase 6)
 exclude = ["core"]
 

@@ -1,6 +1,7 @@
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
@@ -9,7 +10,9 @@ use crate::graph::view::GraphView;
 use crate::graph::{bfs, AdjEntry, Adjacency, Change, Traversal, Visit};
 use crate::model::{Direction, Edge, EdgeId, Node, NodeId};
 use crate::schema::*;
+use crate::search::VecChange;
 use crate::value::Props;
+use crate::vector::hnsw::{Hnsw, HnswParams};
 
 /// An embedded vector + graph database stored in a single file.
 ///
@@ -18,9 +21,13 @@ use crate::value::Props;
 /// `LinkDb` is `Send + Sync`; share it via `Arc`.
 pub struct LinkDb {
     db: Database,
-    opts: Options,
+    pub(crate) opts: Options,
+    pub(crate) opts_hnsw: HnswParams,
     /// Latest in-memory graph view (CSR + delta), if built.
     view: Mutex<Option<Arc<GraphView>>>,
+    /// One ANN index per vector space, built at open and kept in sync with
+    /// every commit (entries are generation-tagged for snapshot visibility).
+    pub(crate) vectors: RwLock<HashMap<String, Hnsw>>,
 }
 
 /// Tuning knobs for [`LinkDb::open_with`].
@@ -32,6 +39,14 @@ pub struct Options {
     /// Fold the delta into a new CSR once it holds at least
     /// `max(merge_min_ops, csr_edges / 8)` edge mutations.
     pub merge_min_ops: usize,
+    /// HNSW: max links per node on upper layers (layer 0 uses 2·m).
+    pub hnsw_m: usize,
+    /// HNSW: beam width while inserting.
+    pub hnsw_ef_construction: usize,
+    /// Default beam width for queries (`SearchQuery::ef` overrides it).
+    pub ef_search: usize,
+    /// Spaces with at most this many vectors are searched exactly.
+    pub flat_search_threshold: usize,
 }
 
 impl Default for Options {
@@ -39,6 +54,10 @@ impl Default for Options {
         Self {
             graph_cache: true,
             merge_min_ops: 1024,
+            hnsw_m: 16,
+            hnsw_ef_construction: 200,
+            ef_search: 64,
+            flat_search_threshold: 2048,
         }
     }
 }
@@ -51,12 +70,20 @@ impl LinkDb {
 
     pub fn open_with(path: impl AsRef<Path>, opts: Options) -> Result<Self> {
         let db = Database::create(path)?;
+        let opts_hnsw = HnswParams {
+            m: opts.hnsw_m.max(2),
+            ef_construction: opts.hnsw_ef_construction.max(1),
+            flat_threshold: opts.flat_search_threshold,
+        };
         let this = Self {
             db,
             opts,
+            opts_hnsw,
             view: Mutex::new(None),
+            vectors: RwLock::new(HashMap::new()),
         };
         this.init()?;
+        this.load_vectors()?;
         Ok(this)
     }
 
@@ -79,8 +106,10 @@ impl LinkDb {
                     })
                 }
             }
-            if meta.get(META_GRAPH_GEN)?.is_none() {
-                meta.insert(META_GRAPH_GEN, 0)?;
+            for k in [META_COMMIT_GEN, META_NEXT_SPACE] {
+                if meta.get(k)?.is_none() {
+                    meta.insert(k, if k == META_NEXT_SPACE { 1 } else { 0 })?;
+                }
             }
             // Create every table up front so read transactions never hit
             // TableDoesNotExist on a fresh database.
@@ -90,6 +119,8 @@ impl LinkDb {
             tx.open_table(ADJ_IN)?;
             tx.open_table(NODE_KEYS)?;
             tx.open_table(NODE_LABEL)?;
+            tx.open_table(SPACES)?;
+            tx.open_table(VECTORS)?;
         }
         tx.commit()?;
         Ok(())
@@ -98,7 +129,7 @@ impl LinkDb {
     /// Start a read-only snapshot transaction.
     pub fn begin_read(&self) -> Result<ReadTx<'_>> {
         let tx = self.db.begin_read()?;
-        let gen = graph_gen(&tx.open_table(META)?)?;
+        let gen = commit_gen(&tx.open_table(META)?)?;
         Ok(ReadTx {
             tx,
             db: self,
@@ -115,7 +146,12 @@ impl LinkDb {
             tx: self.db.begin_write()?,
             db: self,
             changes: RefCell::new(Vec::new()),
+            vec_changes: RefCell::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn raw(&self) -> &Database {
+        &self.db
     }
 
     /// Reclaim free space in the file. Requires no open transactions.
@@ -169,11 +205,11 @@ impl LinkDb {
     }
 }
 
-fn graph_gen(meta: &impl ReadableTable<&'static str, u64>) -> Result<u64> {
-    Ok(meta.get(META_GRAPH_GEN)?.map(|g| g.value()).unwrap_or(0))
+pub(crate) fn commit_gen(meta: &impl ReadableTable<&'static str, u64>) -> Result<u64> {
+    Ok(meta.get(META_COMMIT_GEN)?.map(|g| g.value()).unwrap_or(0))
 }
 
-fn scan_adj(
+pub(crate) fn scan_adj(
     t: &impl ReadableTable<(u64, u64), AdjValue>,
     node: u64,
     skip_self: bool,
@@ -196,9 +232,9 @@ fn scan_adj(
 }
 
 /// Traversal over the on-disk adjacency tables.
-struct TableAdj<O, I> {
-    out: O,
-    inn: I,
+pub(crate) struct TableAdj<O, I> {
+    pub out: O,
+    pub inn: I,
 }
 
 impl<O, I> Adjacency for TableAdj<O, I>
@@ -220,7 +256,10 @@ where
 
 // ── shared read helpers (work on both read-only and writable tables) ─────────
 
-fn read_node(nodes: &impl ReadableTable<u64, &'static [u8]>, id: NodeId) -> Result<Option<Node>> {
+pub(crate) fn read_node(
+    nodes: &impl ReadableTable<u64, &'static [u8]>,
+    id: NodeId,
+) -> Result<Option<Node>> {
     let Some(g) = nodes.get(id.0)? else {
         return Ok(None);
     };
@@ -382,9 +421,9 @@ macro_rules! read_api {
 
 /// Read-only snapshot. Sees only data committed before it was opened.
 pub struct ReadTx<'db> {
-    tx: redb::ReadTransaction,
-    db: &'db LinkDb,
-    gen: u64,
+    pub(crate) tx: redb::ReadTransaction,
+    pub(crate) db: &'db LinkDb,
+    pub(crate) gen: u64,
     view: OnceCell<Arc<GraphView>>,
 }
 
@@ -394,8 +433,20 @@ impl ReadTx<'_> {
     /// Breadth-first expansion from `seeds`. Seeds that do not exist are
     /// ignored. Uses the in-memory graph view when enabled.
     pub fn bfs(&self, seeds: &[NodeId], t: &Traversal) -> Result<Vec<Visit>> {
+        let seeds = self.existing(seeds)?;
+        self.with_adjacency(|adj| bfs(adj, &seeds, t))
+    }
+
+    /// Run `f` against the fastest adjacency source for this snapshot.
+    pub(crate) fn with_adjacency<R>(
+        &self,
+        f: impl FnOnce(&dyn Adjacency) -> Result<R>,
+    ) -> Result<R> {
         if !self.db.opts.graph_cache {
-            return self.table_bfs(seeds, t);
+            return f(&TableAdj {
+                out: self.tx.open_table(ADJ_OUT)?,
+                inn: self.tx.open_table(ADJ_IN)?,
+            });
         }
         let view = match self.view.get() {
             Some(v) => v.clone(),
@@ -404,7 +455,7 @@ impl ReadTx<'_> {
                 self.view.get_or_init(|| v).clone()
             }
         };
-        bfs(&*view, &self.existing(seeds)?, t)
+        f(&*view)
     }
 
     /// BFS that always reads the on-disk tables (bypasses the graph cache).
@@ -418,9 +469,10 @@ impl ReadTx<'_> {
 // ── write transaction ────────────────────────────────────────────────────────
 
 pub struct WriteTx<'db> {
-    tx: redb::WriteTransaction,
-    db: &'db LinkDb,
+    pub(crate) tx: redb::WriteTransaction,
+    pub(crate) db: &'db LinkDb,
     changes: RefCell<Vec<Change>>,
+    pub(crate) vec_changes: RefCell<Vec<VecChange>>,
 }
 
 impl WriteTx<'_> {
@@ -432,18 +484,28 @@ impl WriteTx<'_> {
         self.table_bfs(seeds, t)
     }
 
+    /// Commit atomically.
+    ///
+    /// Vector-index changes are applied *before* the storage commit, tagged
+    /// with the new generation (so no existing reader can see them), and
+    /// rolled back if the commit fails. Graph-view changes are replayed after.
     pub fn commit(self) -> Result<()> {
         let changes = self.changes.into_inner();
-        if changes.is_empty() {
+        let vec_changes = self.vec_changes.into_inner();
+        if changes.is_empty() && vec_changes.is_empty() {
             return Ok(self.tx.commit()?);
         }
         let before = {
             let mut meta = self.tx.open_table(META)?;
-            let g = graph_gen(&meta)?;
-            meta.insert(META_GRAPH_GEN, g + 1)?;
+            let g = commit_gen(&meta)?;
+            meta.insert(META_COMMIT_GEN, g + 1)?;
             g
         };
-        self.tx.commit()?;
+        let undo = self.db.apply_vectors(before + 1, &vec_changes);
+        if let Err(e) = self.tx.commit() {
+            self.db.undo_vectors(undo);
+            return Err(e.into());
+        }
         if self.db.opts.graph_cache {
             self.db.after_commit(before, &changes);
         }
@@ -454,7 +516,7 @@ impl WriteTx<'_> {
         Ok(self.tx.abort()?)
     }
 
-    fn next_id(&self, counter: &str) -> Result<u64> {
+    pub(crate) fn next_id(&self, counter: &str) -> Result<u64> {
         let mut meta = self.tx.open_table(META)?;
         let id = meta
             .get(counter)?
@@ -490,7 +552,7 @@ impl WriteTx<'_> {
         decode(g.value())
     }
 
-    fn node_exists(&self, id: NodeId) -> Result<bool> {
+    pub(crate) fn node_exists(&self, id: NodeId) -> Result<bool> {
         Ok(self.tx.open_table(NODES)?.get(id.0)?.is_some())
     }
 
@@ -579,6 +641,7 @@ impl WriteTx<'_> {
         for e in incident {
             self.delete_edge(e)?;
         }
+        self.remove_all_vectors(id)?;
         if let Some(key) = &rec.key {
             self.tx.open_table(NODE_KEYS)?.remove(key.as_str())?;
         }
