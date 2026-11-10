@@ -1,0 +1,200 @@
+# LinkingMem v2 — Architecture Plan
+
+> Status: **draft** · 2026-11-10
+> Supersedes the server-first direction in [roadmap.md](./roadmap.md).
+
+## 1. Direction
+
+v1 is a server-centric graph-RAG system (axum server + Python plugins + Gemini).
+v2 splits it into two independent products:
+
+| Layer | Name | What it is |
+|---|---|---|
+| Storage | **`linkingmem-core`** | Embedded vector + graph database — "SQLite for vector + graph". In-process library, single file, ACID, no server, no model. |
+| Memory | **`linkingmem-sdk`** | AI-agent memory management built on core: remember / recall / forget / consolidate, pluggable embedder + LLM, scopes, decay. |
+| (optional) | `linkingmem-server` | Thin axum wrapper over core, for people who want v1-style HTTP access. |
+
+```
+┌──────────────────────────────────────────────┐
+│  linkingmem-sdk  (Python first, TS later)    │
+│  remember · recall · forget · consolidate    │
+│  Embedder / LLM protocols, scopes, decay     │
+└──────────────────────┬───────────────────────┘
+                       │ PyO3 / napi-rs / C ABI
+┌──────────────────────▼───────────────────────┐
+│  linkingmem-core  (Rust)                     │
+│  single-file DB · transactions · HNSW ·      │
+│  adjacency · properties · filters · BFS      │
+└──────────────────────────────────────────────┘
+```
+
+### Core principle
+
+**The engine knows nothing about models.** Callers pass vectors in; the engine
+never calls an embedder or an LLM. Everything with "memory" semantics —
+importance, decay, dedup, summarisation, entity resolution — lives in the SDK.
+
+`linkingmem-core` must not depend on `tokio`, `axum`, `reqwest`, `hyper`, or
+any HTTP / async runtime.
+
+## 2. Repository layout (target)
+
+```
+Cargo.toml                    # [workspace]
+crates/
+  linkingmem-core/            # embedded engine (lib)
+  linkingmem-server/          # axum wrapper (bin) — v1 api/, middleware/, metrics
+  linkingmem-py/              # PyO3 bindings → `linkingmem` wheel (maturin)
+  linkingmem-node/            # napi-rs bindings (later)
+  linkingmem-capi/            # C ABI (later)
+sdk/
+  python/linkingmem_sdk/      # memory layer
+  typescript/                 # later
+core/                         # v1 — frozen, kept building until server is ported
+plugins/                      # v1 — becomes SDK embedder/LLM adapters
+```
+
+## 3. `linkingmem-core`
+
+### 3.1 Data model
+
+```
+Node  { id: u64, label: String, props: Props, vector: Option<Vec<f32>> }
+Edge  { id: u64, from: u64, to: u64, label: String, weight: f32,
+        props: Props, vector: Option<Vec<f32>> }
+Props = ordered map<String, Value>   // Value: null|bool|i64|f64|string|bytes|list|map
+```
+
+Changes vs v1 `NodeInfo` / `EdgeInfo`:
+- IDs `u32` → **`u64`** (v1 `instance_id << 24` caps at ~16M nodes per instance).
+- Fixed fields (`name`, `full_context`, `embed_context`, `image_url`, …) become
+  ordinary props. The engine does not interpret text.
+- `weight` (degree importance) is computed by the engine and exposed as a
+  read-only score input, not stored by the user.
+- Optional `external_id` unique index stays (upsert by stable key).
+
+A DB has one or more **vector spaces** (name + dim + metric), declared at
+creation. A node/edge vector belongs to a space. This replaces v1's implicit
+"one global dim" (and the CLIP 512 vs text 384 mismatch footgun).
+
+### 3.2 Storage
+
+| Concern | Choice | Notes |
+|---|---|---|
+| Metadata, props, adjacency, indexes, WAL | **`redb`** | Pure Rust, ACID, MVCC, single file, crash-safe. |
+| Vectors | mmap segment(s) next to / inside the DB | Reuse v1 `vector/store.rs` layout. |
+| ANN index | **mutable HNSW** (insert + tombstone delete + compaction) | Replaces `instant-distance`, which is build-once only. Evaluate `usearch` vs in-house. |
+| Read-optimised graph | CSR snapshot + delta overlay | Reuse v1 `graph/csr.rs` + `delta.rs` idea (LSM): writes go to delta, background compaction rebuilds CSR. |
+
+File: `agent.lmem` (+ `agent.lmem-vec` sidecar if vectors stay outside redb).
+
+Concurrency model (SQLite-like): many readers, one writer; snapshot isolation
+per read transaction. Multi-process access via file lock (v1 `fs2` pattern).
+
+Alternative considered: **SQLite extension** (à la `sqlite-vec`). Much easier
+distribution, but multi-hop traversal in SQL is slow and we lose control of the
+storage layout. Rejected for core; may ship later as a thin adapter.
+
+### 3.3 API sketch (Rust)
+
+```rust
+let db = LinkDb::open("agent.lmem", OpenOptions::default())?;
+db.create_space("text", 384, Metric::Cosine)?;
+
+let mut tx = db.begin_write()?;
+let a = tx.put_node("memory", props!{"text": "User likes black coffee"},
+                    Some(("text", &vec)))?;
+let b = tx.upsert_node_by_key("entity:coffee", "entity", props!{}, None)?;
+tx.put_edge(a, b, "mentions", 1.0, props!{}, None)?;
+tx.commit()?;
+
+let rx = db.begin_read()?;
+let hits = rx.search(SearchQuery {
+    space: "text",
+    vector: &q,
+    k: 10,
+    filter: Filter::eq("user_id", "u1").and(Filter::gt("ts", t0)),
+    expand: Expand { hops: 2, edge_labels: None, max_nodes: 50 },
+    scoring: Scoring::balanced(),          // α·sim + β·proximity + γ·weight
+})?;
+```
+
+Operations: `put/get/update/delete` node & edge, `neighbors`, `bfs`,
+`search` (vector + filter + expand + score), `scan` by label/prop,
+`compact`, `backup`, `stats`.
+
+### 3.4 What is reused from v1
+
+| v1 | v2 |
+|---|---|
+| `graph/csr.rs`, `bfs_expand`, scoring α/β/γ (`query.rs`) | **Port** to core read path. |
+| `delta.rs` WAL + merge | **Port the design**; WAL moves into redb transactions. |
+| `vector/store.rs` mmap | **Port.** |
+| `vector/hnsw.rs` (`instant-distance`) | **Replace** with mutable HNSW. |
+| `entity_resolution.rs`, `plugin.rs`, multihop | **Move to SDK.** |
+| `api/`, `middleware/`, `metrics.rs`, `cache.rs`, `config.rs` | **Move to `linkingmem-server`.** |
+
+## 4. `linkingmem-sdk`
+
+### 4.1 Responsibilities
+
+- **Write path**: text/messages → (optional LLM extraction of facts/entities)
+  → embed → dedup / entity resolution against existing memories → store nodes
+  + edges in core.
+- **Read path**: query → embed → `core.search` with scope filter + graph
+  expand → rerank by relevance × recency × importance → return memories
+  (+ optional context string for prompts).
+- **Lifecycle**: decay, forget (TTL / low importance), consolidate (merge
+  duplicates, summarise episodic → semantic), conflict update ("used to like X,
+  now likes Y").
+- **Scopes**: `user_id`, `agent_id`, `session_id`, custom — stored as props,
+  enforced via core filters.
+
+### 4.2 Memory model on top of the graph
+
+| Memory type | Graph representation |
+|---|---|
+| Episodic (events, messages) | `memory` node, `kind=episodic`, `ts`, linked `next` in time |
+| Semantic (facts) | `memory` node, `kind=semantic`, linked `derived_from` → episodic |
+| Entity | `entity` node keyed by `external_id`, linked `mentions` ← memories |
+| Relation between entities | edge `entity → entity` with label + props |
+
+### 4.3 API sketch (Python)
+
+```python
+from linkingmem_sdk import Memory
+from linkingmem_sdk.embedders import SentenceTransformerEmbedder
+from linkingmem_sdk.llms import AnthropicLLM
+
+mem = Memory("agent.lmem",
+             embedder=SentenceTransformerEmbedder("BAAI/bge-m3"),
+             llm=AnthropicLLM())            # optional: extraction / consolidation
+
+mem.remember("User likes black coffee", scope={"user_id": "u1"})
+hits = mem.recall("favourite drink?", scope={"user_id": "u1"}, k=5)
+mem.forget(older_than="90d", scope={"user_id": "u1"})
+mem.consolidate(scope={"user_id": "u1"})
+```
+
+`Embedder` and `LLM` are protocols; v1 `plugins/` become adapters
+(SentenceTransformers, CLIP, ONNX, Gemini, Anthropic, OpenAI…).
+
+## 5. Phases
+
+| Phase | Deliverable | Exit criteria |
+|---|---|---|
+| **0 — Scaffold** | Cargo workspace; `crates/linkingmem-core` with redb, data model, put/get/delete, transactions. v1 `core/` still builds. | Unit tests: CRUD, crash-recovery, reopen. |
+| **1 — Graph** | Adjacency in redb, CSR snapshot + delta, `neighbors`, `bfs`, external_id upsert. | Port v1 `test_graph.rs`; traversal bench ≥ v1. |
+| **2 — Vector** | Vector spaces, mmap store, mutable HNSW w/ delete, filtered search, hybrid search + scoring. | Recall@10 ≥ 0.95 on bench; port `test_scoring.rs`. |
+| **3 — Python binding** | `linkingmem` wheel via maturin (PyO3). | `pip install` + quickstart works on macOS/Linux. |
+| **4 — SDK MVP** | `remember / recall / forget`, scopes, embedder protocol, dedup. | End-to-end example agent; LoCoMo-style eval baseline. |
+| **5 — SDK lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4 baseline. |
+| **6 — Server port** | `linkingmem-server` on core; v1 `core/` retired. | v1 integration tests pass against new server. |
+| **7 — More bindings** | Node (napi-rs), C ABI. | |
+
+## 6. Open questions
+
+- "teher" — product/system the SDK must integrate with? (affects SDK API shape)
+- Vectors inside redb vs sidecar mmap file (single-file purity vs ANN speed).
+- HNSW: `usearch` dependency vs in-house implementation.
+- Licensing / naming of the new crates and PyPI package.
