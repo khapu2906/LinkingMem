@@ -149,23 +149,43 @@ impl LinkDb {
 
     /// Start a read-only snapshot transaction.
     pub fn begin_read(&self) -> Result<ReadTx<'_>> {
-        let tx = self.db.begin_read()?;
-        let gen = commit_gen(&tx.open_table(META)?)?;
-        Ok(ReadTx {
-            tx,
-            db: self,
-            gen,
-            view: OnceCell::new(),
-        })
+        self.read_with(DbRef::Borrowed(self))
     }
 
     /// Start a write transaction. Blocks while another writer is active.
     /// Changes become visible to new readers only after [`WriteTx::commit`];
     /// dropping without committing rolls back.
     pub fn begin_write(&self) -> Result<WriteTx<'_>> {
+        self.write_with(DbRef::Borrowed(self))
+    }
+
+    /// Like [`begin_read`](Self::begin_read), but the transaction keeps the
+    /// database alive itself (no borrow) — for language bindings and other
+    /// owners that cannot express lifetimes.
+    pub fn begin_read_owned(self: &Arc<Self>) -> Result<ReadTx<'static>> {
+        self.read_with(DbRef::Owned(self.clone()))
+    }
+
+    /// Owned counterpart of [`begin_write`](Self::begin_write).
+    pub fn begin_write_owned(self: &Arc<Self>) -> Result<WriteTx<'static>> {
+        self.write_with(DbRef::Owned(self.clone()))
+    }
+
+    fn read_with<'a>(&self, db: DbRef<'a>) -> Result<ReadTx<'a>> {
+        let tx = self.db.begin_read()?;
+        let gen = commit_gen(&tx.open_table(META)?)?;
+        Ok(ReadTx {
+            tx,
+            db,
+            gen,
+            view: OnceCell::new(),
+        })
+    }
+
+    fn write_with<'a>(&self, db: DbRef<'a>) -> Result<WriteTx<'a>> {
         Ok(WriteTx {
             tx: self.db.begin_write()?,
-            db: self,
+            db,
             changes: RefCell::new(Vec::new()),
             vec_changes: RefCell::new(Vec::new()),
         })
@@ -222,6 +242,22 @@ impl LinkDb {
         // another commit may have raced us between the two locks
         if slot.as_ref().is_some_and(|v| v.gen == before) {
             *slot = Some(Arc::new(next));
+        }
+    }
+}
+
+/// A transaction's handle on its database: borrowed, or shared ownership.
+pub(crate) enum DbRef<'a> {
+    Borrowed(&'a LinkDb),
+    Owned(Arc<LinkDb>),
+}
+
+impl std::ops::Deref for DbRef<'_> {
+    type Target = LinkDb;
+    fn deref(&self) -> &LinkDb {
+        match self {
+            DbRef::Borrowed(d) => d,
+            DbRef::Owned(d) => d,
         }
     }
 }
@@ -443,7 +479,8 @@ macro_rules! read_api {
 /// Read-only snapshot. Sees only data committed before it was opened.
 pub struct ReadTx<'db> {
     pub(crate) tx: redb::ReadTransaction,
-    pub(crate) db: &'db LinkDb,
+    // declared after `tx` so the transaction is dropped before the database
+    pub(crate) db: DbRef<'db>,
     pub(crate) gen: u64,
     view: OnceCell<Arc<GraphView>>,
 }
@@ -491,7 +528,8 @@ impl ReadTx<'_> {
 
 pub struct WriteTx<'db> {
     pub(crate) tx: redb::WriteTransaction,
-    pub(crate) db: &'db LinkDb,
+    // declared after `tx` so the transaction is dropped before the database
+    pub(crate) db: DbRef<'db>,
     changes: RefCell<Vec<Change>>,
     pub(crate) vec_changes: RefCell<Vec<VecChange>>,
 }

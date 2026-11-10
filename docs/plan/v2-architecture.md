@@ -188,7 +188,7 @@ mem.consolidate(scope={"user_id": "u1"})
 | **2 — Vector** ✅ | Vector spaces, mutable HNSW w/ delete, filtered search, hybrid search + scoring. | Recall@10 ≥ 0.95 on bench ✅ (0.994 @ ef=32, 50k×128). |
 | **2b — Vector perf** ✅ | Property index + filter planner, persisted HNSW. | 1%-filtered QPS ≥ 10× baseline ✅ (~350×); reopen without rebuild ✅ (17 s → 0.13 s). |
 | *backlog* | Parallel bulk HNSW build, edge vectors, in-memory filter columns for non-selective filters. | |
-| **3 — Python binding** | `linkingmem` wheel via maturin (PyO3). | `pip install` + quickstart works on macOS/Linux. |
+| **3 — Python binding** ✅ | `linkingmem` wheel via maturin (PyO3 0.30, abi3 ≥ 3.11). | `maturin develop` + pytest green on macOS; CI builds on Linux + macOS. |
 | **4 — SDK MVP** | `remember / recall / forget`, scopes, embedder protocol, dedup. | End-to-end example agent; LoCoMo-style eval baseline. |
 | **5 — SDK lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4 baseline. |
 | **6 — Server port** | `linkingmem-server` on core; v1 `core/` retired. | v1 integration tests pass against new server. |
@@ -244,6 +244,25 @@ mem.consolidate(scope={"user_id": "u1"})
   `vectors` table), retired slots store vectors inline. Loaded only when its generation
   equals the current `commit_gen` and every hash matches; otherwise rebuilt and
   immediately re-checkpointed (crash-safe by construction).
+
+### Phase 3 notes (shipped)
+
+- Crate `crates/linkingmem-py` → Python package `linkingmem` (native module
+  `linkingmem._native`, typed via `_native.pyi`, `py.typed`). One abi3 wheel per platform
+  for CPython ≥ 3.11 (3.11 is the first limited-API version with the buffer protocol,
+  needed for zero-copy NumPy input; 3.10 is EOL since Oct 2026).
+- API mirrors `sqlite3`: `lm.open(path, **options)` → `Database`; `db.write()` /
+  `db.read()` transactions as context managers (commit on success, rollback on error);
+  `db.search` / `db.hybrid_search` shortcuts release the GIL.
+- Ids are `int`, props are `dict` (None/bool/int/float/str/bytes/list/dict), vectors are
+  lists, `array.array` or NumPy float32/float64. Filters: `Filter.eq(...) & Filter.gte(...)`,
+  `~f`, `|`, or dict shorthand `{"user_id": "u1", "tag": ["a", "b"]}`.
+- Exceptions: `LinkingMemError` ⊃ `NotFoundError`, `ConflictError`, `InvalidVectorError`,
+  `TransactionClosedError`.
+- Core change: `LinkDb::begin_read_owned` / `begin_write_owned` (transactions holding an
+  `Arc<LinkDb>`) so bindings need no lifetimes.
+- Overhead (20k × 128, Python loop): 75 µs/query unfiltered, 35 µs with a 1 % indexed
+  filter, ingest ≈ 4.1k nodes/s.
 
 ## 6. Open questions
 

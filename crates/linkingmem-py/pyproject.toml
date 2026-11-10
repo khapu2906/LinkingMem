@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "linkingmem"
+description = "Embedded vector + graph database — SQLite-style storage for AI memory"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+keywords = ["vector database", "graph database", "embedded", "hnsw", "rag", "ai memory"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Database :: Database Engines/Servers",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "numpy>=1.26"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "linkingmem._native"
+features = ["extension-module"]

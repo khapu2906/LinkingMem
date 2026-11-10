@@ -65,7 +65,32 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        # the Python extension is tested through pytest in its own job
+        run: cargo test --workspace --exclude linkingmem-py
+
+  python-binding:
+    name: Python binding (linkingmem)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and test
+        working-directory: crates/linkingmem-py
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install maturin pytest numpy
+          maturin develop --release
+          pytest -q
 
   python:
     name: Python tests

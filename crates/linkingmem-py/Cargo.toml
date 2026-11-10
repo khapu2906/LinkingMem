@@ -1,0 +1,19 @@
+[package]
+name = "linkingmem-py"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "linkingmem_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+linkingmem-core = { path = "../linkingmem-core" }
+pyo3 = { version = "0.30.1", features = ["abi3-py311", "multiple-pymethods"] }
+
+[features]
+# maturin enables this when building the wheel
+extension-module = ["pyo3/extension-module"]

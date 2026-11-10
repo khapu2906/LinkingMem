@@ -8,6 +8,11 @@ __pycache__/
 *.mmap
 data
 .venv
+
+# Python extension built in place by `maturin develop`
+*.so
+*.pyd
+.pytest_cache/
 logs
 
 # VitePress docs site
