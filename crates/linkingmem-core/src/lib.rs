@@ -23,6 +23,7 @@ mod db;
 mod error;
 mod filter;
 mod graph;
+mod index;
 mod model;
 mod schema;
 mod search;

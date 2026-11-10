@@ -186,7 +186,8 @@ mem.consolidate(scope={"user_id": "u1"})
 | **0 — Scaffold** ✅ | Cargo workspace; `crates/linkingmem-core` with redb, data model, put/get/delete, transactions. v1 `core/` still builds. | Unit tests: CRUD, crash-recovery, reopen. |
 | **1 — Graph** ✅ | Adjacency in redb, CSR snapshot + delta, `neighbors`, `bfs`, external_id upsert. | Port v1 `test_graph.rs`; traversal bench ≥ v1. |
 | **2 — Vector** ✅ | Vector spaces, mutable HNSW w/ delete, filtered search, hybrid search + scoring. | Recall@10 ≥ 0.95 on bench ✅ (0.994 @ ef=32, 50k×128). |
-| **2b — Vector perf** | Property index + filter planner, persisted HNSW, parallel bulk build, edge vectors. | 1%-filtered QPS ≥ 10× baseline; reopen without rebuild. |
+| **2b — Vector perf** ✅ | Property index + filter planner, persisted HNSW. | 1%-filtered QPS ≥ 10× baseline ✅ (~350×); reopen without rebuild ✅ (17 s → 0.13 s). |
+| *backlog* | Parallel bulk HNSW build, edge vectors, in-memory filter columns for non-selective filters. | |
 | **3 — Python binding** | `linkingmem` wheel via maturin (PyO3). | `pip install` + quickstart works on macOS/Linux. |
 | **4 — SDK MVP** | `remember / recall / forget`, scopes, embedder protocol, dedup. | End-to-end example agent; LoCoMo-style eval baseline. |
 | **5 — SDK lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4 baseline. |
@@ -228,8 +229,24 @@ mem.consolidate(scope={"user_id": "u1"})
 - Not yet: edge vectors (v1 edge HNSW), `WriteTx::search` over uncommitted vectors.
 - Benchmarks and findings: [benchmark.md](./benchmark.md).
 
+### Phase 2b notes (shipped)
+
+- `create_index(key)` / `drop_index` / `indexes()`; entries `(key, value, node)` in
+  `prop_idx`, maintained on insert / upsert / set / merge / delete, backfilled on create.
+  Values use an order-preserving encoding; integral floats encode as ints so the index
+  agrees with `Filter`'s loose numeric equality. Lists / maps / NaN are not indexed.
+- `find_nodes(&Filter)` — SQL-`WHERE`-like lookup using indexes when possible.
+- Planner: Label / Eq / In / Range on indexed keys, And (intersect, residual check for
+  unindexed parts), Or (union if all children plannable). Selective → exact scan over
+  candidates via the index's version chain (snapshot-correct); otherwise filtered HNSW.
+- HNSW snapshot (`hnsw_snap` table): written by `LinkDb::checkpoint()` and on drop
+  (`Options::checkpoint_on_close`). Live slots store a vector hash (vectors stay in the
+  `vectors` table), retired slots store vectors inline. Loaded only when its generation
+  equals the current `commit_gen` and every hash matches; otherwise rebuilt and
+  immediately re-checkpointed (crash-safe by construction).
+
 ## 6. Open questions
 
 - "teher" — product/system the SDK must integrate with? (affects SDK API shape)
-- Vectors inside redb (current) vs sidecar mmap file — revisit with persisted HNSW in 2b.
+- Vectors inside redb (current) vs sidecar mmap file — snapshot load is already 0.13 s at 50k; revisit at ≥ 1M.
 - Licensing / naming of the new crates and PyPI package.

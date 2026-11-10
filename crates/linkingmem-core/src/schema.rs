@@ -11,6 +11,9 @@
 //! | `node_label` | (label, node_id)    | ()           |
 //! | `spaces`     | name                | SpaceRecord  |
 //! | `vectors`    | (space_id, node_id) | f32 LE bytes |
+//! | `indexes`    | prop key            | ()           |
+//! | `prop_idx`   | (key, value, node)  | ()           |
+//! | `hnsw_snap`  | (space_id, chunk)   | HNSW snapshot bytes |
 
 use crate::error::{Error, Result};
 use crate::value::Props;
@@ -32,6 +35,10 @@ pub const NODE_LABEL: TableDefinition<(&str, u64), ()> = TableDefinition::new("n
 
 pub const SPACES: TableDefinition<&str, &[u8]> = TableDefinition::new("spaces");
 pub const VECTORS: TableDefinition<(u32, u64), &[u8]> = TableDefinition::new("vectors");
+
+pub const INDEXES: TableDefinition<&str, ()> = TableDefinition::new("indexes");
+pub const PROP_IDX: TableDefinition<(&str, &[u8], u64), ()> = TableDefinition::new("prop_idx");
+pub const HNSW_SNAP: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("hnsw_snap");
 
 pub const META_FORMAT: &str = "format_version";
 pub const META_NEXT_NODE: &str = "next_node_id";

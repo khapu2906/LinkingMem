@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use redb::{ReadableDatabase, ReadableTable};
 
-use crate::db::{read_node, LinkDb, ReadTx, WriteTx};
+use std::sync::atomic::Ordering;
+
+use crate::db::{commit_gen, read_node, LinkDb, ReadTx, WriteTx};
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::graph::{Traversal, Visit};
@@ -183,24 +185,109 @@ pub(crate) enum VecUndo {
 }
 
 impl LinkDb {
-    /// Build every space's index from storage (called once at open).
+    /// Load every space's index at open: from its persisted snapshot when
+    /// that snapshot matches the current commit generation, otherwise by
+    /// rebuilding from the stored vectors (then checkpointing).
     pub(crate) fn load_vectors(&self) -> Result<()> {
         let tx = self.db_read()?;
+        let gen = commit_gen(&tx.open_table(META)?)?;
         let spaces = tx.open_table(SPACES)?;
         let vectors = tx.open_table(VECTORS)?;
+        let snaps = tx.open_table(HNSW_SNAP)?;
         let mut map = HashMap::new();
+        let mut report = Vec::new();
+        let mut rebuilt = false;
         for item in spaces.iter()? {
             let (name, rec) = item?;
             let rec: SpaceRecord = decode(rec.value())?;
-            let mut h = Hnsw::new(rec.dim as usize, rec.metric, self.opts_hnsw);
+            let (dim, metric) = (rec.dim as usize, rec.metric);
+            let mut live: Vec<(u64, Vec<f32>)> = Vec::new();
             for v in vectors.range((rec.id, 0)..=(rec.id, u64::MAX))? {
                 let (k, v) = v?;
-                h.insert(k.value().1, &from_bytes(v.value()), 0);
+                live.push((k.value().1, from_bytes(v.value())));
             }
+            let mut bytes = Vec::new();
+            for c in snaps.range((rec.id, 0)..=(rec.id, u32::MAX))? {
+                bytes.extend_from_slice(c?.1.value());
+            }
+            let snap = if bytes.is_empty() {
+                None
+            } else {
+                Hnsw::deserialize(
+                    &bytes,
+                    dim,
+                    metric,
+                    self.opts_hnsw,
+                    gen,
+                    live.iter().cloned(),
+                )
+            };
+            let from_snapshot = snap.is_some();
+            let h = snap.unwrap_or_else(|| {
+                let mut h = Hnsw::new(dim, metric, self.opts_hnsw);
+                for (id, v) in &live {
+                    h.insert(*id, v, 0);
+                }
+                rebuilt |= !live.is_empty();
+                h
+            });
+            report.push((name.value().to_owned(), from_snapshot));
             map.insert(name.value().to_owned(), h);
         }
+        drop((spaces, vectors, snaps, tx));
         *self.vectors.write().unwrap() = map;
+        *self.load_report.lock().unwrap() = report;
+        if rebuilt && self.opts.checkpoint_on_close {
+            self.checkpoint()?;
+        } else if !rebuilt {
+            self.last_checkpoint.store(gen, Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    /// Persist all vector indexes so the next open can skip rebuilding them.
+    /// Cheap no-op if nothing changed since the last checkpoint. Called
+    /// automatically on drop when `Options::checkpoint_on_close` is set.
+    pub fn checkpoint(&self) -> Result<()> {
+        // Holding the write lock means no commit is applying index changes,
+        // so the in-memory indexes correspond exactly to `gen`.
+        let tx = self.raw().begin_write()?;
+        let gen = commit_gen(&tx.open_table(META)?)?;
+        if self.last_checkpoint.load(Ordering::SeqCst) == gen {
+            tx.abort()?;
+            return Ok(());
+        }
+        {
+            let spaces: Vec<(String, u32)> = tx
+                .open_table(SPACES)?
+                .iter()?
+                .map(|r| {
+                    let (k, v) = r?;
+                    Ok((k.value().to_owned(), decode::<SpaceRecord>(v.value())?.id))
+                })
+                .collect::<Result<_>>()?;
+            let map = self.vectors.read().unwrap();
+            let mut snaps = tx.open_table(HNSW_SNAP)?;
+            snaps.retain(|_, _| false)?;
+            for (name, id) in spaces {
+                if let Some(h) = map.get(&name) {
+                    let bytes = h.serialize(gen);
+                    for (i, chunk) in bytes.chunks(4 << 20).enumerate() {
+                        snaps.insert((id, i as u32), chunk)?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        self.last_checkpoint.store(gen, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// For each space: whether its index was loaded from a snapshot (`true`)
+    /// or rebuilt (`false`) at open. Exposed for tests and diagnostics.
+    #[doc(hidden)]
+    pub fn index_load_report(&self) -> Vec<(String, bool)> {
+        self.load_report.lock().unwrap().clone()
     }
 
     pub(crate) fn apply_vectors(&self, gen: u64, changes: &[VecChange]) -> Vec<VecUndo> {
@@ -429,18 +516,40 @@ impl ReadTx<'_> {
                     }
                 })
         };
+        let ef = q.ef.unwrap_or(self.db.opts.ef_search).max(q.k);
+        // Pre-filter when the filter is index-backed and selective enough that
+        // an exact scan of the candidates beats filtered graph search
+        // (cost ≈ c vs ≈ ef·2m·n/c → break-even c ≈ √(ef·2m·n); the 0.7 factor
+        // is fitted in docs/plan/benchmark.md: an index entry + distance
+        // costs ~0.19 µs, a filtered graph visit with a node decode ~2× more).
+        let plan = match &q.filter {
+            Some(f) => {
+                let (n, sample) = {
+                    let map = self.db.vectors.read().unwrap();
+                    map.get(q.space)
+                        .map_or((0, Vec::new()), |h| (h.slots(), h.sample(64, self.gen)))
+                };
+                let cap = (0.7 * ((ef * 2 * self.db.opts_hnsw.m * n) as f64).sqrt()) as usize;
+                let cap = cap.max(self.db.opts.flat_search_threshold).max(q.k);
+                self.plan_filter(f, cap, || {
+                    let hits = sample.iter().filter(|&&id| accept(id)).count();
+                    hits * n / sample.len().max(1)
+                })?
+            }
+            None => None,
+        };
         let raw = {
             let map = self.db.vectors.read().unwrap();
             let h = map
                 .get(q.space)
                 .ok_or_else(|| Error::Corrupt(format!("no index for space '{}'", q.space)))?;
-            h.search(
-                &qv,
-                q.k,
-                q.ef.unwrap_or(self.db.opts.ef_search),
-                self.gen,
-                &mut accept,
-            )
+            match plan {
+                Some(p) => {
+                    let exact = p.exact;
+                    h.scan(&qv, &p.ids, q.k, self.gen, &mut |id| exact || accept(id))
+                }
+                None => h.search(&qv, q.k, ef, self.gen, &mut accept),
+            }
         };
         if let Some(e) = err.into_inner() {
             return Err(e);

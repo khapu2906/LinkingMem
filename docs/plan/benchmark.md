@@ -122,14 +122,42 @@ cargo run --release -p linkingmem-bench --bin recall -- \
 
 Graph micro-bench (Phase 1): cached BFS 3–3.5× faster than on-disk tables (2 hops: 89 µs vs 308 µs, 20k nodes / 100k edges).
 
+### 2026-11-10 — Phase 2b: property index + filter planner + persisted HNSW
+
+Same machine/config (`recall --n 50000 --dim 128 --queries 200`), index on `bucket`
+(`--no-index` for the baseline column). Filtered runs use ef=128.
+
+| selectivity | no index (QPS) | indexed (QPS) | speed-up | strategy picked |
+|---|---|---|---|---|
+| 1% | 38 | **13,466** (p50 70 µs) | ~350× | pre-filter exact scan |
+| 5% | 136 | **2,050** | 15× | pre-filter exact scan |
+| 10% | 251 | **1,067** | 4.3× | pre-filter exact scan |
+| 15% | 367 | **691** | 1.9× | pre-filter exact scan |
+| 25% | 586 | 529 | ≈ | filtered HNSW |
+| 50% | 1,363 | 1,035 | 0.76× | filtered HNSW (+probe/sample overhead ≈ 0.2 ms) |
+
+| metric | before (2) | after (2b) |
+|---|---|---|
+| reopen | 17.0 s (rebuild) | **0.13 s** (snapshot load) |
+| close (checkpoint) | — | 0.10–0.13 s |
+| file size | 67.4 MB | 83.9 MB (+ index entries + HNSW snapshot) |
+
+Planner cost model (fitted): pre-filter costs ≈ 0.19 µs per candidate (index entry +
+distance); filtered HNSW ≈ 0.4 ms / selectivity at this n. Break-even ≈
+`0.7·√(ef·2m·n)` candidates (≈ 10k here). A 1024-entry probe plus a 64-node sample
+estimate avoid wasting a full index scan on non-selective filters.
+
 ### Findings → next optimisations
 
-1. **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter
+1. ✅ *(fixed in 2b)* **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter
    decodes the node record from redb, and selective filters fall back to brute force over
    *all* slots. Fix (Phase 2b): secondary property index (start with equality on scope keys
    like `user_id`) + a query planner: *pre-filter* (index → candidate set → exact scan)
    when selective, in-graph filtering otherwise.
-2. **Ingest / reopen ≈ 3k vec/s** at 128-d, efC=200 (HNSW insert dominates). Fix: persist
-   the HNSW graph (no rebuild on open), parallel bulk build, lower default efC for small spaces.
+2. *(reopen fixed in 2b)* **Ingest / reopen ≈ 3k vec/s** at 128-d, efC=200 (HNSW insert
+   dominates). Reopen now loads a snapshot. Still open: parallel bulk build for ingest.
+4. Non-selective filters (≥ 25%) still decode the node record for every visited
+   candidate. Option: keep indexed scalar props in a compact in-memory column per space
+   so filtered HNSW checks membership without touching redb.
 3. Unfiltered recall/QPS curve is healthy and stable under churn — no action needed before
    peer comparison.

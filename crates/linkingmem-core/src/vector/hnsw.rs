@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, HashMap};
 use super::Metric;
 
 pub(crate) const LIVE: u64 = u64::MAX;
+const NONE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HnswParams {
@@ -33,6 +34,20 @@ impl Ord for Cand {
     }
 }
 impl PartialOrd for Cand {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct OrdF32(f32);
+impl Eq for OrdF32 {}
+impl Ord for OrdF32 {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.0.total_cmp(&o.0)
+    }
+}
+impl PartialOrd for OrdF32 {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         Some(self.cmp(o))
     }
@@ -64,8 +79,11 @@ pub(crate) struct Hnsw {
     del_gen: Vec<u64>,
     /// slot → layer → neighbour slots
     links: Vec<Vec<Vec<u32>>>,
-    /// external id → newest slot
-    current: HashMap<u64, u32>,
+    /// external id → newest slot (kept after delete so old snapshots can
+    /// still walk the version chain)
+    latest: HashMap<u64, u32>,
+    /// slot → previous version of the same external id (`NONE` if first)
+    prev: Vec<u32>,
     entry: Option<u32>,
     max_level: usize,
     rng: u64,
@@ -75,8 +93,14 @@ pub(crate) struct Hnsw {
 /// Information needed to roll back an `insert` / `remove`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Undo {
-    Insert { slot: u32, prev: Option<u32> },
-    Remove { slot: u32 },
+    Insert {
+        slot: u32,
+        prev: Option<u32>,
+        retired_prev: bool,
+    },
+    Remove {
+        slot: u32,
+    },
 }
 
 impl Hnsw {
@@ -91,7 +115,8 @@ impl Hnsw {
             ins_gen: Vec::new(),
             del_gen: Vec::new(),
             links: Vec::new(),
-            current: HashMap::new(),
+            latest: HashMap::new(),
+            prev: Vec::new(),
             entry: None,
             max_level: 0,
             rng: 0x2545_F491_4F6C_DD1D,
@@ -141,16 +166,26 @@ impl Hnsw {
         self.ins_gen.push(gen);
         self.del_gen.push(LIVE);
         self.links.push(vec![Vec::new(); level + 1]);
-        let prev = self.current.insert(ext, slot);
+        let prev = self.latest.insert(ext, slot);
+        self.prev.push(prev.unwrap_or(NONE));
+        let mut retired_prev = false;
         if let Some(p) = prev {
-            self.del_gen[p as usize] = gen;
-            self.dead += 1;
+            if self.del_gen[p as usize] == LIVE {
+                self.del_gen[p as usize] = gen;
+                self.dead += 1;
+                retired_prev = true;
+            }
         }
+        let undo = Undo::Insert {
+            slot,
+            prev,
+            retired_prev,
+        };
 
         let Some(mut ep) = self.entry else {
             self.entry = Some(slot);
             self.max_level = level;
-            return Undo::Insert { slot, prev };
+            return undo;
         };
         let q = v.to_vec();
         for lc in (level + 1..=self.max_level).rev() {
@@ -173,12 +208,15 @@ impl Hnsw {
             self.entry = Some(slot);
             self.max_level = level;
         }
-        Undo::Insert { slot, prev }
+        undo
     }
 
     /// Retire the current vector of `ext` at generation `gen`.
     pub fn remove(&mut self, ext: u64, gen: u64) -> Option<Undo> {
-        let slot = self.current.remove(&ext)?;
+        let slot = *self.latest.get(&ext)?;
+        if self.del_gen[slot as usize] != LIVE {
+            return None;
+        }
         self.del_gen[slot as usize] = gen;
         self.dead += 1;
         Some(Undo::Remove { slot })
@@ -186,26 +224,31 @@ impl Hnsw {
 
     pub fn undo(&mut self, u: Undo) {
         match u {
-            Undo::Insert { slot, prev } => {
+            Undo::Insert {
+                slot,
+                prev,
+                retired_prev,
+            } => {
                 let s = slot as usize;
                 self.del_gen[s] = self.ins_gen[s]; // never visible
                 self.dead += 1;
                 let ext = self.ext[s];
                 match prev {
                     Some(p) => {
-                        self.del_gen[p as usize] = LIVE;
-                        self.dead -= 1;
-                        self.current.insert(ext, p);
+                        self.latest.insert(ext, p);
+                        if retired_prev {
+                            self.del_gen[p as usize] = LIVE;
+                            self.dead -= 1;
+                        }
                     }
                     None => {
-                        self.current.remove(&ext);
+                        self.latest.remove(&ext);
                     }
                 }
             }
             Undo::Remove { slot } => {
                 self.del_gen[slot as usize] = LIVE;
                 self.dead -= 1;
-                self.current.insert(self.ext[slot as usize], slot);
             }
         }
     }
@@ -224,6 +267,67 @@ impl Hnsw {
             }
         }
         h
+    }
+
+    /// The vector of `ext` as seen by a reader at `gen`, if any.
+    pub fn get_visible(&self, ext: u64, gen: u64) -> Option<&[f32]> {
+        let mut s = *self.latest.get(&ext)?;
+        loop {
+            if self.visible(s, gen) {
+                return Some(self.vec(s));
+            }
+            s = self.prev[s as usize];
+            if s == NONE {
+                return None;
+            }
+        }
+    }
+
+    /// Up to `n` evenly spaced external ids visible at `gen` (for selectivity
+    /// estimation).
+    pub fn sample(&self, n: usize, gen: u64) -> Vec<u64> {
+        let step = (self.slots() / n.max(1)).max(1);
+        (0..self.slots() as u32)
+            .step_by(step)
+            .filter(|&s| self.visible(s, gen))
+            .map(|s| self.ext[s as usize])
+            .take(n)
+            .collect()
+    }
+
+    /// Exact top-k over an explicit candidate set (pre-filtered search).
+    pub fn scan(
+        &self,
+        q: &[f32],
+        candidates: &[u64],
+        k: usize,
+        gen: u64,
+        accept: &mut dyn FnMut(u64) -> bool,
+    ) -> Vec<(u64, f32)> {
+        let mut heap: BinaryHeap<(OrdF32, u64)> = BinaryHeap::with_capacity(k + 1);
+        if k == 0 {
+            return Vec::new();
+        }
+        for &id in candidates {
+            let Some(v) = self.get_visible(id, gen) else {
+                continue;
+            };
+            let d = OrdF32(self.metric.distance(q, v));
+            if heap.len() == k && d >= heap.peek().unwrap().0 {
+                continue;
+            }
+            if !accept(id) {
+                continue;
+            }
+            heap.push((d, id));
+            if heap.len() > k {
+                heap.pop();
+            }
+        }
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|(d, id)| (id, d.0))
+            .collect()
     }
 
     // ── search ───────────────────────────────────────────────────────────────
@@ -392,6 +496,163 @@ impl Hnsw {
     }
 }
 
+// ── persistence ──────────────────────────────────────────────────────────────
+
+const MAGIC: &[u8; 4] = b"LMH1";
+
+pub(crate) fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn metric_tag(m: Metric) -> u8 {
+    match m {
+        Metric::Cosine => 0,
+        Metric::Dot => 1,
+        Metric::L2 => 2,
+    }
+}
+
+struct Cursor<'a>(&'a [u8]);
+impl Cursor<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
+impl Hnsw {
+    /// Serialise the graph as of commit generation `gen`. Live slots store a
+    /// hash of their vector (the vector itself lives in the `vectors` table);
+    /// retired slots store the vector inline because navigation still needs it.
+    pub fn serialize(&self, gen: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.slots() * (32 + self.p.m * 12));
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&gen.to_le_bytes());
+        out.extend_from_slice(&(self.dim as u32).to_le_bytes());
+        out.push(metric_tag(self.metric));
+        out.extend_from_slice(&(self.p.m as u32).to_le_bytes());
+        out.extend_from_slice(&self.entry.unwrap_or(NONE).to_le_bytes());
+        out.extend_from_slice(&(self.max_level as u32).to_le_bytes());
+        out.extend_from_slice(&self.rng.to_le_bytes());
+        out.extend_from_slice(&(self.slots() as u64).to_le_bytes());
+        for s in 0..self.slots() as u32 {
+            let i = s as usize;
+            let live = self.del_gen[i] == LIVE;
+            out.extend_from_slice(&self.ext[i].to_le_bytes());
+            out.push(live as u8);
+            out.push(self.links[i].len() as u8);
+            if live {
+                out.extend_from_slice(&fnv64(&super::to_bytes(self.vec(s))).to_le_bytes());
+            } else {
+                out.extend_from_slice(&super::to_bytes(self.vec(s)));
+            }
+            for layer in &self.links[i] {
+                out.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+                for &n in layer {
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    /// Restore a graph saved by [`serialize`]. Returns `None` — caller must
+    /// rebuild — unless the snapshot is for `gen`, matches `dim`/`metric`/`m`,
+    /// and `live_vectors` contains exactly the snapshot's live vectors.
+    pub fn deserialize(
+        bytes: &[u8],
+        dim: usize,
+        metric: Metric,
+        p: HnswParams,
+        gen: u64,
+        live_vectors: impl Iterator<Item = (u64, Vec<f32>)>,
+    ) -> Option<Self> {
+        let mut c = Cursor(bytes);
+        if c.take(4)? != MAGIC || c.u64()? != gen {
+            return None;
+        }
+        if c.u32()? as usize != dim || c.u8()? != metric_tag(metric) || c.u32()? as usize != p.m {
+            return None;
+        }
+        let entry = c.u32()?;
+        let max_level = c.u32()? as usize;
+        let rng = c.u64()?;
+        let n = c.u64()? as usize;
+
+        let mut h = Hnsw::new(dim, metric, p);
+        h.entry = (entry != NONE).then_some(entry);
+        h.max_level = max_level;
+        h.rng = rng;
+        h.data = vec![0.0; n * dim];
+        let mut hashes: HashMap<u64, (u32, u64)> = HashMap::new();
+        for s in 0..n as u32 {
+            let ext = c.u64()?;
+            let live = c.u8()? == 1;
+            let levels = c.u8()? as usize;
+            if live {
+                hashes.insert(ext, (s, c.u64()?));
+                h.latest.insert(ext, s);
+                h.del_gen.push(LIVE);
+            } else {
+                let v = super::from_bytes(c.take(dim * 4)?);
+                let i = s as usize * dim;
+                h.data[i..i + dim].copy_from_slice(&v);
+                h.del_gen.push(0);
+                h.dead += 1;
+            }
+            h.ext.push(ext);
+            h.ins_gen.push(0);
+            h.prev.push(NONE);
+            let mut ls = Vec::with_capacity(levels);
+            for _ in 0..levels {
+                let len = c.u32()? as usize;
+                let mut layer = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let nb = c.u32()?;
+                    if nb as usize >= n {
+                        return None;
+                    }
+                    layer.push(nb);
+                }
+                ls.push(layer);
+            }
+            h.links.push(ls);
+        }
+        if !c.0.is_empty() || entry != NONE && entry as usize >= n {
+            return None;
+        }
+        let mut filled = 0;
+        for (ext, v) in live_vectors {
+            let (s, hash) = hashes.get(&ext).copied()?;
+            if v.len() != dim || fnv64(&super::to_bytes(&v)) != hash {
+                return None;
+            }
+            let i = s as usize * dim;
+            h.data[i..i + dim].copy_from_slice(&v);
+            filled += 1;
+        }
+        (filled == hashes.len()).then_some(h)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +785,64 @@ mod tests {
             assert!(got.iter().all(|(id, _)| f(*id) && live(*id as usize)));
             assert!(recall(&got, &exact(&vs, q, 5, |i| live(i) && f(i as u64))) >= 0.8);
         }
+    }
+
+    #[test]
+    fn version_chain_serves_old_snapshots() {
+        let mut h = Hnsw::new(2, Metric::L2, params(0));
+        h.insert(1, &[0.0, 0.0], 1);
+        h.insert(1, &[1.0, 1.0], 2);
+        h.remove(1, 3);
+        assert_eq!(h.get_visible(1, 0), None);
+        assert_eq!(h.get_visible(1, 1), Some(&[0.0, 0.0][..]));
+        assert_eq!(h.get_visible(1, 2), Some(&[1.0, 1.0][..]));
+        assert_eq!(h.get_visible(1, 3), None);
+        assert!(h.remove(1, 4).is_none(), "already removed");
+        let got = h.scan(&[0.0, 0.0], &[1, 99], 5, 1, &mut |_| true);
+        assert_eq!(got, vec![(1, 0.0)]);
+    }
+
+    #[test]
+    fn serialize_roundtrip_including_retired_slots() {
+        let vs = data(500, 8);
+        let mut h = Hnsw::new(8, Metric::L2, params(0));
+        for (i, v) in vs.iter().enumerate() {
+            h.insert(i as u64, v, 0);
+        }
+        for i in (0..500).step_by(3) {
+            h.remove(i as u64, 1);
+        }
+        let bytes = h.serialize(7);
+        let live = || {
+            (0..500)
+                .filter(|i| i % 3 != 0)
+                .map(|i| (i as u64, vs[i].clone()))
+        };
+        let g = Hnsw::deserialize(&bytes, 8, Metric::L2, params(0), 7, live()).unwrap();
+        let q = &data(1, 8)[0];
+        assert_eq!(
+            g.search(q, 10, 64, 9, &mut |_| true),
+            h.search(q, 10, 64, 9, &mut |_| true)
+        );
+
+        // wrong gen, missing vector, or changed vector → None
+        assert!(Hnsw::deserialize(&bytes, 8, Metric::L2, params(0), 8, live()).is_none());
+        assert!(Hnsw::deserialize(&bytes, 8, Metric::L2, params(0), 7, live().skip(1)).is_none());
+        let changed = live().map(|(i, mut v)| {
+            if i == 1 {
+                v[0] += 1.0;
+            }
+            (i, v)
+        });
+        assert!(Hnsw::deserialize(&bytes, 8, Metric::L2, params(0), 7, changed).is_none());
+        assert!(Hnsw::deserialize(
+            &bytes[..bytes.len() - 1],
+            8,
+            Metric::L2,
+            params(0),
+            7,
+            live()
+        )
+        .is_none());
     }
 }

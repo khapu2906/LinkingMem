@@ -1,6 +1,6 @@
 //! End-to-end ANN benchmark through the public `LinkDb` API.
 //!
-//! Measures ingest throughput, reopen (index rebuild) time, recall@k vs QPS
+//! Measures ingest throughput, close/reopen time, recall@k vs QPS
 //! across `ef`, filtered search at several selectivities, and recall after
 //! streaming churn (delete + insert). Ground truth is exact brute force.
 //!
@@ -33,6 +33,7 @@ struct Args {
     ef_construction: usize,
     batch: usize,
     noise: f32,
+    index: bool,
 }
 
 fn parse() -> Args {
@@ -51,6 +52,7 @@ fn parse() -> Args {
         ef_construction: 200,
         batch: 10_000,
         noise: 1.0,
+        index: true,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let list = |s: &str| {
@@ -88,6 +90,11 @@ fn parse() -> Args {
             "--ef-construction" => a.ef_construction = v.parse().unwrap(),
             "--batch" => a.batch = v.parse().unwrap(),
             "--noise" => a.noise = v.parse().unwrap(),
+            "--no-index" => {
+                a.index = false;
+                i += 1;
+                continue;
+            }
             "-h" | "--help" => {
                 println!("see module docs in crates/linkingmem-bench/src/recall.rs");
                 std::process::exit(0);
@@ -307,6 +314,10 @@ fn main() {
         "- HNSW m = {}, ef_construction = {}",
         a.m, a.ef_construction
     );
+    println!(
+        "- property index on `bucket`: {}",
+        if a.index { "yes" } else { "no" }
+    );
     println!("- single-threaded queries, end-to-end through LinkDb (redb + index)");
 
     let dir = tempfile::tempdir().unwrap();
@@ -323,12 +334,17 @@ fn main() {
     {
         let tx = db.begin_write().unwrap();
         tx.create_space("v", dim, a.metric).unwrap();
+        if a.index {
+            tx.create_index("bucket").unwrap();
+        }
         tx.commit().unwrap();
     }
     let t = Instant::now();
     let mut data = ingest(&db, &base, a.batch, 0);
     let ingest_s = t.elapsed().as_secs_f64();
-    drop(db);
+    let t = Instant::now();
+    drop(db); // checkpoint on close
+    let close_s = t.elapsed().as_secs_f64();
     let file_mb = std::fs::metadata(&path).unwrap().len() as f64 / 1e6;
 
     let t = Instant::now();
@@ -343,7 +359,13 @@ fn main() {
         ingest_s,
         n as f64 / ingest_s
     );
-    println!("| reopen (index rebuild) | {reopen_s:.1} s |");
+    println!("| close (index checkpoint) | {close_s:.2} s |");
+    let how = if db.index_load_report().iter().all(|r| r.1) {
+        "snapshot load"
+    } else {
+        "index rebuild"
+    };
+    println!("| reopen ({how}) | {reopen_s:.2} s |");
     println!("| file size | {file_mb:.1} MB |");
 
     // ── recall vs ef ──

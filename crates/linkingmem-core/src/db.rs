@@ -1,6 +1,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
@@ -28,6 +29,17 @@ pub struct LinkDb {
     /// One ANN index per vector space, built at open and kept in sync with
     /// every commit (entries are generation-tagged for snapshot visibility).
     pub(crate) vectors: RwLock<HashMap<String, Hnsw>>,
+    /// Commit generation of the last persisted index snapshot.
+    pub(crate) last_checkpoint: AtomicU64,
+    pub(crate) load_report: Mutex<Vec<(String, bool)>>,
+}
+
+impl Drop for LinkDb {
+    fn drop(&mut self) {
+        if self.opts.checkpoint_on_close {
+            let _ = self.checkpoint();
+        }
+    }
 }
 
 /// Tuning knobs for [`LinkDb::open_with`].
@@ -47,6 +59,9 @@ pub struct Options {
     pub ef_search: usize,
     /// Spaces with at most this many vectors are searched exactly.
     pub flat_search_threshold: usize,
+    /// Persist vector indexes when the database is dropped, so the next open
+    /// loads them instead of rebuilding. See [`LinkDb::checkpoint`].
+    pub checkpoint_on_close: bool,
 }
 
 impl Default for Options {
@@ -58,6 +73,7 @@ impl Default for Options {
             hnsw_ef_construction: 200,
             ef_search: 64,
             flat_search_threshold: 2048,
+            checkpoint_on_close: true,
         }
     }
 }
@@ -81,6 +97,8 @@ impl LinkDb {
             opts_hnsw,
             view: Mutex::new(None),
             vectors: RwLock::new(HashMap::new()),
+            last_checkpoint: AtomicU64::new(u64::MAX),
+            load_report: Mutex::new(Vec::new()),
         };
         this.init()?;
         this.load_vectors()?;
@@ -121,6 +139,9 @@ impl LinkDb {
             tx.open_table(NODE_LABEL)?;
             tx.open_table(SPACES)?;
             tx.open_table(VECTORS)?;
+            tx.open_table(INDEXES)?;
+            tx.open_table(PROP_IDX)?;
+            tx.open_table(HNSW_SNAP)?;
         }
         tx.commit()?;
         Ok(())
@@ -561,6 +582,7 @@ impl WriteTx<'_> {
     /// Insert a new node without an external key.
     pub fn insert_node(&self, label: &str, props: Props) -> Result<NodeId> {
         let id = NodeId(self.next_id(META_NEXT_NODE)?);
+        self.index_props(id, &props, true)?;
         self.write_node(
             id,
             &NodeRecord {
@@ -582,6 +604,7 @@ impl WriteTx<'_> {
             Some(raw) => {
                 let id = NodeId(raw);
                 let old = self.load_node(id)?;
+                self.index_props(id, &old.props, false)?;
                 if old.label != label {
                     let mut idx = self.tx.open_table(NODE_LABEL)?;
                     idx.remove((old.label.as_str(), id.0))?;
@@ -596,6 +619,7 @@ impl WriteTx<'_> {
                 id
             }
         };
+        self.index_props(id, &props, true)?;
         self.write_node(
             id,
             &NodeRecord {
@@ -610,6 +634,8 @@ impl WriteTx<'_> {
     /// Replace all props of a node.
     pub fn set_node_props(&self, id: NodeId, props: Props) -> Result<()> {
         let mut rec = self.load_node(id)?;
+        self.index_props(id, &rec.props, false)?;
+        self.index_props(id, &props, true)?;
         rec.props = props;
         self.write_node(id, &rec)
     }
@@ -617,7 +643,9 @@ impl WriteTx<'_> {
     /// Merge `props` into a node's props (given keys overwrite existing ones).
     pub fn merge_node_props(&self, id: NodeId, props: Props) -> Result<()> {
         let mut rec = self.load_node(id)?;
+        self.index_props(id, &rec.props, false)?;
         rec.props.extend(props);
+        self.index_props(id, &rec.props, true)?;
         self.write_node(id, &rec)
     }
 
@@ -642,6 +670,7 @@ impl WriteTx<'_> {
             self.delete_edge(e)?;
         }
         self.remove_all_vectors(id)?;
+        self.index_props(id, &rec.props, false)?;
         if let Some(key) = &rec.key {
             self.tx.open_table(NODE_KEYS)?.remove(key.as_str())?;
         }
