@@ -21,12 +21,14 @@
 
 mod db;
 mod error;
+mod graph;
 mod model;
 mod schema;
 mod value;
 
-pub use db::{LinkDb, ReadTx, WriteTx};
+pub use db::{LinkDb, Options, ReadTx, WriteTx};
 pub use error::{Error, Result};
+pub use graph::{Traversal, Visit};
 pub use model::{Direction, Edge, EdgeId, Node, NodeId};
 pub use schema::FORMAT_VERSION;
 pub use value::{Props, Value};

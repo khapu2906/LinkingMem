@@ -1,8 +1,12 @@
+use std::cell::{OnceCell, RefCell};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
 use crate::error::{Error, Result};
+use crate::graph::view::GraphView;
+use crate::graph::{bfs, AdjEntry, Adjacency, Change, Traversal, Visit};
 use crate::model::{Direction, Edge, EdgeId, Node, NodeId};
 use crate::schema::*;
 use crate::value::Props;
@@ -14,13 +18,44 @@ use crate::value::Props;
 /// `LinkDb` is `Send + Sync`; share it via `Arc`.
 pub struct LinkDb {
     db: Database,
+    opts: Options,
+    /// Latest in-memory graph view (CSR + delta), if built.
+    view: Mutex<Option<Arc<GraphView>>>,
+}
+
+/// Tuning knobs for [`LinkDb::open_with`].
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Keep an in-memory CSR + delta view of the graph for fast traversal.
+    /// When `false`, traversals read the on-disk adjacency tables directly.
+    pub graph_cache: bool,
+    /// Fold the delta into a new CSR once it holds at least
+    /// `max(merge_min_ops, csr_edges / 8)` edge mutations.
+    pub merge_min_ops: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            graph_cache: true,
+            merge_min_ops: 1024,
+        }
+    }
 }
 
 impl LinkDb {
     /// Open the database at `path`, creating it if it does not exist.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, Options::default())
+    }
+
+    pub fn open_with(path: impl AsRef<Path>, opts: Options) -> Result<Self> {
         let db = Database::create(path)?;
-        let this = Self { db };
+        let this = Self {
+            db,
+            opts,
+            view: Mutex::new(None),
+        };
         this.init()?;
         Ok(this)
     }
@@ -44,6 +79,9 @@ impl LinkDb {
                     })
                 }
             }
+            if meta.get(META_GRAPH_GEN)?.is_none() {
+                meta.insert(META_GRAPH_GEN, 0)?;
+            }
             // Create every table up front so read transactions never hit
             // TableDoesNotExist on a fresh database.
             tx.open_table(NODES)?;
@@ -58,24 +96,125 @@ impl LinkDb {
     }
 
     /// Start a read-only snapshot transaction.
-    pub fn begin_read(&self) -> Result<ReadTx> {
+    pub fn begin_read(&self) -> Result<ReadTx<'_>> {
+        let tx = self.db.begin_read()?;
+        let gen = graph_gen(&tx.open_table(META)?)?;
         Ok(ReadTx {
-            tx: self.db.begin_read()?,
+            tx,
+            db: self,
+            gen,
+            view: OnceCell::new(),
         })
     }
 
     /// Start a write transaction. Blocks while another writer is active.
     /// Changes become visible to new readers only after [`WriteTx::commit`];
     /// dropping without committing rolls back.
-    pub fn begin_write(&self) -> Result<WriteTx> {
+    pub fn begin_write(&self) -> Result<WriteTx<'_>> {
         Ok(WriteTx {
             tx: self.db.begin_write()?,
+            db: self,
+            changes: RefCell::new(Vec::new()),
         })
     }
 
     /// Reclaim free space in the file. Requires no open transactions.
     pub fn compact(&mut self) -> Result<bool> {
         Ok(self.db.compact()?)
+    }
+
+    /// The cached view if it matches `gen`, otherwise one built from `tx`
+    /// (installed as the shared view when it is newer than the current one).
+    fn view_for(&self, tx: &redb::ReadTransaction, gen: u64) -> Result<Arc<GraphView>> {
+        if let Some(v) = self.view.lock().unwrap().as_ref() {
+            if v.gen == gen {
+                return Ok(v.clone());
+            }
+        }
+        let adj = tx.open_table(ADJ_OUT)?;
+        let mut rows = Vec::new();
+        for item in adj.iter()? {
+            let (k, v) = item?;
+            let (from, id) = k.value();
+            let (to, label, weight) = v.value();
+            rows.push((id, from, to, label.to_owned(), weight));
+        }
+        let built = Arc::new(GraphView::build(
+            gen,
+            rows.iter()
+                .map(|(i, f, t, l, w)| (*i, *f, *t, l.as_str(), *w)),
+        ));
+        let mut slot = self.view.lock().unwrap();
+        if slot.as_ref().is_none_or(|v| v.gen < gen) {
+            *slot = Some(built.clone());
+        }
+        Ok(built)
+    }
+
+    /// Replay a committed transaction's edge changes onto the cached view.
+    fn after_commit(&self, before: u64, changes: &[Change]) {
+        let base = match self.view.lock().unwrap().as_ref() {
+            Some(v) if v.gen == before => v.clone(),
+            _ => return, // no view, or stale: it will be rebuilt on demand
+        };
+        let mut next = base.apply(before + 1, changes);
+        if next.delta_ops() >= self.opts.merge_min_ops.max(next.csr_edges() / 8) {
+            next = next.merged();
+        }
+        let mut slot = self.view.lock().unwrap();
+        // another commit may have raced us between the two locks
+        if slot.as_ref().is_some_and(|v| v.gen == before) {
+            *slot = Some(Arc::new(next));
+        }
+    }
+}
+
+fn graph_gen(meta: &impl ReadableTable<&'static str, u64>) -> Result<u64> {
+    Ok(meta.get(META_GRAPH_GEN)?.map(|g| g.value()).unwrap_or(0))
+}
+
+fn scan_adj(
+    t: &impl ReadableTable<(u64, u64), AdjValue>,
+    node: u64,
+    skip_self: bool,
+    f: &mut dyn FnMut(AdjEntry<'_>),
+) -> Result<()> {
+    for item in t.range((node, 0)..=(node, u64::MAX))? {
+        let (k, v) = item?;
+        let (other, label, weight) = v.value();
+        if skip_self && other == node {
+            continue;
+        }
+        f(AdjEntry {
+            edge: k.value().1,
+            other,
+            label,
+            weight,
+        });
+    }
+    Ok(())
+}
+
+/// Traversal over the on-disk adjacency tables.
+struct TableAdj<O, I> {
+    out: O,
+    inn: I,
+}
+
+impl<O, I> Adjacency for TableAdj<O, I>
+where
+    O: ReadableTable<(u64, u64), AdjValue>,
+    I: ReadableTable<(u64, u64), AdjValue>,
+{
+    fn for_each(&self, node: u64, dir: Direction, f: &mut dyn FnMut(AdjEntry<'_>)) -> Result<()> {
+        match dir {
+            Direction::Out => scan_adj(&self.out, node, false, f),
+            Direction::In => scan_adj(&self.inn, node, false, f),
+            Direction::Both => {
+                scan_adj(&self.out, node, false, f)?;
+                scan_adj(&self.inn, node, true, f)
+            }
+        }
     }
 }
 
@@ -111,20 +250,20 @@ fn read_edge(edges: &impl ReadableTable<u64, &'static [u8]>, id: EdgeId) -> Resu
 
 /// `(edge_id, other_node_id)` pairs adjacent to `node` in one adjacency table.
 fn adjacent(
-    adj: &impl ReadableTable<(u64, u64), u64>,
+    adj: &impl ReadableTable<(u64, u64), AdjValue>,
     node: NodeId,
 ) -> Result<Vec<(EdgeId, NodeId)>> {
     let mut out = Vec::new();
     for item in adj.range((node.0, 0)..=(node.0, u64::MAX))? {
         let (k, v) = item?;
-        out.push((EdgeId(k.value().1), NodeId(v.value())));
+        out.push((EdgeId(k.value().1), NodeId(v.value().0)));
     }
     Ok(out)
 }
 
 fn adjacent_dir(
-    out_t: &impl ReadableTable<(u64, u64), u64>,
-    in_t: &impl ReadableTable<(u64, u64), u64>,
+    out_t: &impl ReadableTable<(u64, u64), AdjValue>,
+    in_t: &impl ReadableTable<(u64, u64), AdjValue>,
     node: NodeId,
     dir: Direction,
 ) -> Result<Vec<(EdgeId, NodeId)>> {
@@ -216,31 +355,99 @@ macro_rules! read_api {
         pub fn edge_count(&self) -> Result<u64> {
             Ok(self.tx.open_table(EDGES)?.len()?)
         }
+
+        /// Seeds that exist, in input order.
+        fn existing(&self, seeds: &[NodeId]) -> Result<Vec<NodeId>> {
+            let nodes = self.tx.open_table(NODES)?;
+            let mut out = Vec::with_capacity(seeds.len());
+            for &s in seeds {
+                if nodes.get(s.0)?.is_some() {
+                    out.push(s);
+                }
+            }
+            Ok(out)
+        }
+
+        fn table_bfs(&self, seeds: &[NodeId], t: &Traversal) -> Result<Vec<Visit>> {
+            let adj = TableAdj {
+                out: self.tx.open_table(ADJ_OUT)?,
+                inn: self.tx.open_table(ADJ_IN)?,
+            };
+            bfs(&adj, &self.existing(seeds)?, t)
+        }
     };
 }
 
 // ── read transaction ─────────────────────────────────────────────────────────
 
 /// Read-only snapshot. Sees only data committed before it was opened.
-pub struct ReadTx {
+pub struct ReadTx<'db> {
     tx: redb::ReadTransaction,
+    db: &'db LinkDb,
+    gen: u64,
+    view: OnceCell<Arc<GraphView>>,
 }
 
-impl ReadTx {
+impl ReadTx<'_> {
     read_api!();
+
+    /// Breadth-first expansion from `seeds`. Seeds that do not exist are
+    /// ignored. Uses the in-memory graph view when enabled.
+    pub fn bfs(&self, seeds: &[NodeId], t: &Traversal) -> Result<Vec<Visit>> {
+        if !self.db.opts.graph_cache {
+            return self.table_bfs(seeds, t);
+        }
+        let view = match self.view.get() {
+            Some(v) => v.clone(),
+            None => {
+                let v = self.db.view_for(&self.tx, self.gen)?;
+                self.view.get_or_init(|| v).clone()
+            }
+        };
+        bfs(&*view, &self.existing(seeds)?, t)
+    }
+
+    /// BFS that always reads the on-disk tables (bypasses the graph cache).
+    /// Exposed for testing and benchmarking.
+    #[doc(hidden)]
+    pub fn bfs_uncached(&self, seeds: &[NodeId], t: &Traversal) -> Result<Vec<Visit>> {
+        self.table_bfs(seeds, t)
+    }
 }
 
 // ── write transaction ────────────────────────────────────────────────────────
 
-pub struct WriteTx {
+pub struct WriteTx<'db> {
     tx: redb::WriteTransaction,
+    db: &'db LinkDb,
+    changes: RefCell<Vec<Change>>,
 }
 
-impl WriteTx {
+impl WriteTx<'_> {
     read_api!();
 
+    /// Breadth-first expansion that also sees this transaction's
+    /// uncommitted changes.
+    pub fn bfs(&self, seeds: &[NodeId], t: &Traversal) -> Result<Vec<Visit>> {
+        self.table_bfs(seeds, t)
+    }
+
     pub fn commit(self) -> Result<()> {
-        Ok(self.tx.commit()?)
+        let changes = self.changes.into_inner();
+        if changes.is_empty() {
+            return Ok(self.tx.commit()?);
+        }
+        let before = {
+            let mut meta = self.tx.open_table(META)?;
+            let g = graph_gen(&meta)?;
+            meta.insert(META_GRAPH_GEN, g + 1)?;
+            g
+        };
+        self.tx.commit()?;
+        if self.db.opts.graph_cache {
+            self.db.after_commit(before, &changes);
+        }
+        Ok(())
     }
 
     pub fn abort(self) -> Result<()> {
@@ -409,8 +616,19 @@ impl WriteTx {
                 props,
             },
         )?;
-        self.tx.open_table(ADJ_OUT)?.insert((from.0, id.0), to.0)?;
-        self.tx.open_table(ADJ_IN)?.insert((to.0, id.0), from.0)?;
+        self.tx
+            .open_table(ADJ_OUT)?
+            .insert((from.0, id.0), (to.0, label, weight))?;
+        self.tx
+            .open_table(ADJ_IN)?
+            .insert((to.0, id.0), (from.0, label, weight))?;
+        self.changes.borrow_mut().push(Change::Added {
+            id: id.0,
+            from: from.0,
+            to: to.0,
+            label: label.to_owned(),
+            weight,
+        });
         Ok(id)
     }
 
@@ -424,7 +642,21 @@ impl WriteTx {
     pub fn set_edge_weight(&self, id: EdgeId, weight: f32) -> Result<()> {
         let mut rec = self.load_edge(id)?;
         rec.weight = weight;
-        self.write_edge(id, &rec)
+        self.write_edge(id, &rec)?;
+        let label = rec.label.as_str();
+        self.tx
+            .open_table(ADJ_OUT)?
+            .insert((rec.from, id.0), (rec.to, label, weight))?;
+        self.tx
+            .open_table(ADJ_IN)?
+            .insert((rec.to, id.0), (rec.from, label, weight))?;
+        self.changes.borrow_mut().push(Change::Weight {
+            id: id.0,
+            from: rec.from,
+            to: rec.to,
+            weight,
+        });
+        Ok(())
     }
 
     /// Delete an edge. Returns `false` if it did not exist.
@@ -437,6 +669,11 @@ impl WriteTx {
         self.tx.open_table(ADJ_OUT)?.remove((rec.from, id.0))?;
         self.tx.open_table(ADJ_IN)?.remove((rec.to, id.0))?;
         self.tx.open_table(EDGES)?.remove(id.0)?;
+        self.changes.borrow_mut().push(Change::Removed {
+            id: id.0,
+            from: rec.from,
+            to: rec.to,
+        });
         Ok(true)
     }
 }

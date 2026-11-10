@@ -183,14 +183,29 @@ mem.consolidate(scope={"user_id": "u1"})
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
-| **0 — Scaffold** | Cargo workspace; `crates/linkingmem-core` with redb, data model, put/get/delete, transactions. v1 `core/` still builds. | Unit tests: CRUD, crash-recovery, reopen. |
-| **1 — Graph** | Adjacency in redb, CSR snapshot + delta, `neighbors`, `bfs`, external_id upsert. | Port v1 `test_graph.rs`; traversal bench ≥ v1. |
+| **0 — Scaffold** ✅ | Cargo workspace; `crates/linkingmem-core` with redb, data model, put/get/delete, transactions. v1 `core/` still builds. | Unit tests: CRUD, crash-recovery, reopen. |
+| **1 — Graph** ✅ | Adjacency in redb, CSR snapshot + delta, `neighbors`, `bfs`, external_id upsert. | Port v1 `test_graph.rs`; traversal bench ≥ v1. |
 | **2 — Vector** | Vector spaces, mmap store, mutable HNSW w/ delete, filtered search, hybrid search + scoring. | Recall@10 ≥ 0.95 on bench; port `test_scoring.rs`. |
 | **3 — Python binding** | `linkingmem` wheel via maturin (PyO3). | `pip install` + quickstart works on macOS/Linux. |
 | **4 — SDK MVP** | `remember / recall / forget`, scopes, embedder protocol, dedup. | End-to-end example agent; LoCoMo-style eval baseline. |
 | **5 — SDK lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4 baseline. |
 | **6 — Server port** | `linkingmem-server` on core; v1 `core/` retired. | v1 integration tests pass against new server. |
 | **7 — More bindings** | Node (napi-rs), C ABI. | |
+
+### Phase 1 notes (shipped)
+
+- Adjacency tables store `(other, label, weight)` so traversal never decodes edge records.
+- `GraphView` = immutable CSR + delta (added edges / removed ids / weight overrides),
+  replayed from each commit's change log; merged into a new CSR when
+  `delta_ops ≥ max(merge_min_ops, csr_edges / 8)`.
+- Consistency: a `graph_gen` counter in `meta` is bumped per edge-changing commit;
+  a reader only uses the cached view when its snapshot's gen matches, otherwise it
+  builds one from its own snapshot. Proven by a randomized cache-vs-tables
+  equivalence test and a concurrent reader/writer test.
+- Bench (20k nodes / 100k edges, M-series, `cargo bench --bench traversal`):
+  cached BFS is ~3–3.5× faster than reading redb tables
+  (2 hops: 89 µs vs 308 µs; 3 hops: 192 µs vs 689 µs).
+- Degree-based node weight (v1 `γ` term) moves to Phase 2 with scoring.
 
 ## 6. Open questions
 
