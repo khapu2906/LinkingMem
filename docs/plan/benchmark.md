@@ -147,6 +147,40 @@ distance); filtered HNSW ≈ 0.4 ms / selectivity at this n. Break-even ≈
 `0.7·√(ef·2m·n)` candidates (≈ 10k here). A 1024-entry probe plus a 64-node sample
 estimate avoid wasting a full index scan on non-selective filters.
 
+### 2026-11-11 — Phase 4b-1: LoCoMo retrieval, tier A (no LLM, $0)
+
+`sdk/python/.venv/bin/python -I bench/eval/locomo_retrieval.py [--embedder …]` ·
+LoCoMo-10 (sha256 `79fa87e9…`, CC BY-NC 4.0, downloaded on demand, not committed) ·
+5,882 turns → one memory each · 1,982 questions with evidence labels · metric =
+share of evidence turns returned by `Memory.recall` (R@k) and share of questions
+with *all* evidence returned (Hit@k), categories 1–4 (adversarial separately).
+
+| embedder | config | R@5 | R@10 | R@20 | Hit@10 |
+|---|---|---|---|---|---|
+| all-MiniLM-L6-v2 (current default) | vector | 0.353 | 0.444 | 0.542 | 0.398 |
+| all-MiniLM-L6-v2 | graph, seed=k | 0.353 | 0.445 | 0.543 | 0.400 |
+| all-MiniLM-L6-v2 | graph, seed=k/2 | 0.255 | 0.386 | 0.495 | 0.348 |
+| **bge-small-en-v1.5** | vector | **0.486** | **0.581** | **0.684** | **0.525** |
+| bge-small-en-v1.5 | graph, seed=k | 0.486 | 0.581 | 0.684 | 0.525 |
+| bge-small-en-v1.5 | graph, seed=k/2 | 0.363 | 0.512 | 0.617 | 0.460 |
+
+R@10 per category (bge-small, vector): single-hop 0.637 · temporal 0.679 ·
+multi-hop 0.386 · open-domain 0.318 · adversarial 0.462. Recall latency p50 0.3–0.6 ms.
+
+"graph" = heuristic entities (capitalised non-sentence-initial word runs, speaker
+names and entities in > 5 % of turns dropped; 4,659 links) + `recall(hops=1)`.
+
+**Takeaways**
+1. The embedder dominates: same size (384-d), +0.137 R@10, multi-hop 0.25 → 0.39.
+   The current default (`all-MiniLM-L6-v2`) is the weakest link.
+2. Graph expansion over heuristic entities adds nothing (seed=k) or hurts (seed=k/2):
+   expanded memories rarely outscore seeds, and when forced in they displace better
+   vector hits. Entity quality is the bottleneck → LLM extraction (Phase 5), and test
+   other link types (e.g. neighbouring turns in a session — evidence is often adjacent:
+   `["D1:9", "D1:11"]`).
+3. Multi-hop and open-domain remain weakest (< 0.4 R@10) — the categories graph
+   linking is supposed to fix; this is the baseline Phase 5 must beat.
+
 ### Findings → next optimisations
 
 1. ✅ *(fixed in 2b)* **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter

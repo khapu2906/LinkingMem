@@ -20,3 +20,7 @@ node_modules/
 docs/.vitepress/dist
 docs/.vitepress/cache
 .vercel
+
+# third-party eval datasets (license: not redistributed) and local results
+bench/eval/data/
+bench/eval/results/
