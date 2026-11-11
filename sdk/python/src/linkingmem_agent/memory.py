@@ -10,8 +10,7 @@ Graph layout (all inside one `.lmem` file):
   a session are linked ``prev -next-> new``.
 
 Recall = vector search (scope-filtered) → graph expansion through shared
-entities → re-rank with recency and importance. Session chains keep temporal
-order (used by `list`, forgetting, and later consolidation).
+entities and/or session neighbours → re-rank with recency and importance.
 """
 
 from __future__ import annotations
@@ -380,6 +379,7 @@ class Memory:
         k: int = 5,
         hops: int = 1,
         seed_k: int | None = None,
+        expand: Sequence[Literal["entities", "session"]] = ("entities",),
         kinds: Sequence[str] | None = None,
         where: lm.Filter | Mapping[str, Any] | None = None,
         min_score: float | None = None,
@@ -391,9 +391,11 @@ class Memory:
         """Most relevant memories for ``query``.
 
         ``seed_k`` direct vector matches (default ``k``) are expanded ``hops``
-        memory-to-memory steps through shared entities (0 = pure vector
-        search); the best ``k`` of seeds + associated memories
-        are returned. Use ``seed_k < k`` to leave room for associations. Final score =
+        memory-to-memory steps (0 = pure vector search) along the link types in
+        ``expand``: ``"entities"`` (memories sharing an entity) and/or
+        ``"session"`` (neighbouring memories in the same session). The best
+        ``k`` of seeds + associated memories are returned; use ``seed_k < k`` to
+        leave room for associations. Final score =
         hybrid relevance + ``recency_weight``·recency + ``importance_weight``·importance,
         where recency halves every ``recency_half_life``.
         """
@@ -405,25 +407,40 @@ class Memory:
             f = f & (where if isinstance(where, lm.Filter) else self._filter_from_dict(where))
         q = _as_list(embed_query(self.embedder, [query])[0])
         now = time.time()
+        # (edge labels, graph hops, graph hops per memory hop) per expansion type
+        plans = []
+        if hops > 0:
+            for e in dict.fromkeys(expand):
+                if e == "entities":
+                    plans.append((["mentions"], 2 * hops, 2))   # memory → entity → memory
+                elif e == "session":
+                    plans.append((["next"], hops, 1))           # memory → memory
+                else:
+                    raise ValueError(f"unknown expansion {e!r} (use 'entities' / 'session')")
+        if not plans:
+            plans.append((["mentions"], 0, 1))
         with self._db.read() as rx:
-            ranked = rx.hybrid_search(
-                SPACE, q, k=seed_k or k, filter=f,
-                hops=2 * hops,                      # memory → entity → memory
-                labels=["mentions"], max_nodes=max(50, 20 * k),
-                scoring=scoring, limit=4 * k,
-            )
+            best: dict[int, tuple[float, float, int]] = {}  # node → (score, similarity, memory hops)
+            for labels, graph_hops, per_hop in plans:
+                for r in rx.hybrid_search(
+                    SPACE, q, k=seed_k or k, filter=f, hops=graph_hops, labels=labels,
+                    max_nodes=max(50, 20 * k), scoring=scoring, limit=4 * k,
+                ):
+                    cand = (r.score, r.similarity, r.hops // per_hop)
+                    if r.node not in best or cand[0] > best[r.node][0]:
+                        best[r.node] = cand
             out = []
-            for r in ranked:
-                node = rx.get_node(r.node)
+            for nid, (base, sim, mem_hops) in best.items():
+                node = rx.get_node(nid)
                 if node is None:
                     continue
                 age = max(0.0, now - float(node.props["created_at"]))
                 recency = 0.5 ** (age / self.recency_half_life) if self.recency_half_life > 0 else 0.0
                 importance = float(node.props.get("importance", 0.5))
-                score = r.score + self.recency_weight * recency + self.importance_weight * importance
+                score = base + self.recency_weight * recency + self.importance_weight * importance
                 if min_score is not None and score < min_score:
                     continue
-                out.append(self._item(node, score=score, similarity=r.similarity, hops=r.hops // 2))
+                out.append(self._item(node, score=score, similarity=sim, hops=mem_hops))
         out.sort(key=lambda m: m.score, reverse=True)
         return out[:k]
 

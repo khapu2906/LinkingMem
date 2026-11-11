@@ -114,7 +114,7 @@ def extract_entities(turns: list[tuple[str, str]], speakers: set[str], max_df: f
 
 class CachedEmbedder:
     def __init__(self, inner):
-        self.inner, self._cache = inner, {}
+        self.inner, self._cache, self._qcache = inner, {}, {}
 
     @property
     def name(self) -> str:
@@ -124,23 +124,31 @@ class CachedEmbedder:
     def dim(self) -> int:
         return self.inner.dim
 
-    def embed(self, texts):
-        missing = [t for t in dict.fromkeys(texts) if t not in self._cache]
+    @staticmethod
+    def _cached(cache, fn, texts):
+        missing = [t for t in dict.fromkeys(texts) if t not in cache]
         if missing:
-            for t, v in zip(missing, self.inner.embed(missing)):
-                self._cache[t] = [float(x) for x in v]
-        return [self._cache[t] for t in texts]
+            for t, v in zip(missing, fn(missing)):
+                cache[t] = [float(x) for x in v]
+        return [cache[t] for t in texts]
 
-    embed_query = embed
+    def embed(self, texts):
+        return self._cached(self._cache, self.inner.embed, texts)
+
+    def embed_query(self, texts):
+        return self._cached(self._qcache, self.inner.embed_query, texts)
 
 
 # ── eval ─────────────────────────────────────────────────────────────────────
 
 CONFIGS = [
-    # name, uses entities, hops, seed fraction of k
-    ("vector", False, 0, 1.0),
-    ("graph seed=k", True, 1, 1.0),
-    ("graph seed=k/2", True, 1, 0.5),
+    # name, uses entity links, hops, seed fraction of k, expansion types
+    ("vector", False, 0, 1.0, ()),
+    ("entities seed=k", True, 1, 1.0, ("entities",)),
+    ("entities seed=k/2", True, 1, 0.5, ("entities",)),
+    ("session seed=k", False, 1, 1.0, ("session",)),
+    ("session seed=k/2", False, 1, 0.5, ("session",)),
+    ("ent+session seed=k/2", True, 1, 0.5, ("entities", "session")),
 ]
 
 
@@ -176,7 +184,8 @@ def build(sample: dict, embedder, root: Path, with_entities: bool, max_df: float
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", type=Path, default=HERE / "data" / "locomo10.json")
-    ap.add_argument("--embedder", default="sentence-transformers/all-MiniLM-L6-v2")
+    ap.add_argument("--embedder", default="BAAI/bge-small-en-v1.5")
+    ap.add_argument("--query-prompt", default=None, help="instruction prepended to queries (e.g. for BGE)")
     ap.add_argument("--ks", default="5,10,20")
     ap.add_argument("--max-df", type=float, default=0.05, help="drop entities in more than this share of turns")
     ap.add_argument("--limit", type=int, default=None, help="only the first N conversations (smoke test)")
@@ -186,7 +195,7 @@ def main() -> None:
 
     data = load_dataset(args.data)[: args.limit]
     t0 = time.perf_counter()
-    embedder = CachedEmbedder(SentenceTransformerEmbedder(args.embedder))
+    embedder = CachedEmbedder(SentenceTransformerEmbedder(args.embedder, query_prompt=args.query_prompt))
     print(f"embedder {embedder.name} (dim {embedder.dim}) loaded in {time.perf_counter() - t0:.1f}s", file=sys.stderr)
 
     # results[config][k] → list of (category, recall, all_hit)
@@ -208,10 +217,12 @@ def main() -> None:
                     stats["skipped_no_evidence"] += 1
                     continue
                 stats["questions"] += 1
-                for name, with_ent, hops, frac in CONFIGS:
+                for name, with_ent, hops, frac, expand in CONFIGS:
                     for k in ks:
                         t = time.perf_counter()
-                        got = dbs[with_ent].recall(q["question"], k=k, hops=hops, seed_k=max(1, round(k * frac)))
+                        got = dbs[with_ent].recall(
+                            q["question"], k=k, hops=hops, seed_k=max(1, round(k * frac)), expand=expand or ("entities",)
+                        )
                         latency[name].append(time.perf_counter() - t)
                         ids = {m.metadata.get("dia_id") for m in got}
                         results[name][k].append((q["category"], len(ev & ids) / len(ev), ev <= ids))
@@ -228,7 +239,8 @@ def main() -> None:
     lines = [
         "## LoCoMo retrieval (tier A, no LLM)",
         "",
-        f"- embedder: `{embedder.name}` · conversations: {len(data)} · turns: {stats['turns']} · "
+        f"- embedder: `{embedder.name}`" + (f" · query prompt: `{args.query_prompt}`" if args.query_prompt else "")
+        + f" · conversations: {len(data)} · turns: {stats['turns']} · "
         f"questions: {stats['questions']} (skipped {stats['skipped_no_evidence']} without evidence)",
         f"- heuristic entity links: {stats['entity_links']} (max_df={args.max_df}) · "
         f"ingest (both DBs): {stats['ingest_s']:.1f}s",

@@ -209,3 +209,19 @@ def test_shared_db_and_validation(tmp_path):
     with pytest.raises(ValueError):
         m.remember("   ")
     db.close()
+
+
+def test_session_expansion_finds_neighbouring_turns(mem):
+    turns = ["we adopted a puppy yesterday", "what breed is it", "a golden retriever named Bo",
+             "unrelated chat about taxes", "more unrelated chat about weather"]
+    items = mem.remember_many(turns, session_id="s1")
+    vec = mem.recall("adopted a puppy", k=3, seed_k=1, hops=0)
+    assert [m.id for m in vec] == [items[0].id]
+    sess = mem.recall("adopted a puppy", k=3, seed_k=1, hops=1, expand=["session"])
+    assert [m.id for m in sess] == [items[0].id, items[1].id]
+    assert sess[1].hops == 1 and sess[1].via_graph
+    two = mem.recall("adopted a puppy", k=3, seed_k=1, hops=2, expand=["session"])
+    assert {m.id for m in two} == {items[0].id, items[1].id, items[2].id}
+    assert max(m.hops for m in two) == 2
+    with pytest.raises(ValueError):
+        mem.recall("x", expand=["nope"])

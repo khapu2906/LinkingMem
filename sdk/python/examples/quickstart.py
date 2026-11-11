@@ -14,7 +14,7 @@ from linkingmem_agent import Memory
 path = sys.argv[1] if len(sys.argv) > 1 else str(Path(tempfile.mkdtemp()) / "quickstart.lmem")
 
 t = time.perf_counter()
-mem = Memory(path, user_id="alice")  # default: local all-MiniLM-L6-v2 (384-d)
+mem = Memory(path, user_id="alice")  # default: local BAAI/bge-small-en-v1.5 (384-d)
 print(f"opened {path} with {mem.embedder.name} in {time.perf_counter() - t:.1f}s\n")
 
 # A few sessions of things the agent learned about Alice.

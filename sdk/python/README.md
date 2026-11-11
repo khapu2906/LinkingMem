@@ -30,7 +30,7 @@ mem.forget(older_than=90 * 24 * 3600)               # TTL cleanup in scope
 |---|---|
 | **Scope** | `user_id`, `agent_id`, `session_id` — set as defaults on `Memory(...)`, override per call, or `mem.scoped(user_id=...)`. `remember` stores all three; `recall`/`list`/`forget` filter by user + agent, and by session only when passed explicitly. Scopes never leak into each other — not even through graph links. |
 | **Dedup** | Exact (normalised text hash) and semantic (cosine ≥ `dedup_threshold`, default 0.95) duplicates in the same scope are merged instead of stored twice (`item.event == "duplicate"`). |
-| **Graph** | `entities=[...]` (or an `extractor=` function) links memories to shared entity nodes. `recall(hops=1)` follows these links, so related memories surface even when their wording differs (`item.via_graph`); use `seed_k < k` to leave room for them. Memories in one session are also chained in time order. |
+| **Graph** | `entities=[...]` (or an `extractor=` function) links memories to shared entity nodes. `recall(hops=1)` follows these links, so related memories surface even when their wording differs (`item.via_graph`); use `seed_k < k` to leave room for them. Memories in one session are chained in time order; `recall(expand=["session"])` follows that chain to neighbouring memories. |
 | **Ranking** | hybrid relevance (similarity + graph proximity + entity degree) + `recency_weight`·recency (half-life `recency_half_life`, default 30 days) + `importance_weight`·importance. |
 
 ## Embedders
@@ -38,6 +38,7 @@ mem.forget(older_than=90 * 24 * 3600)               # TTL cleanup in scope
 ```python
 from linkingmem_agent import Memory, SentenceTransformerEmbedder, OpenAIEmbedder, VoyageEmbedder, FunctionEmbedder
 
+Memory("a.lmem")                                              # default: BAAI/bge-small-en-v1.5 (English)
 Memory("a.lmem", SentenceTransformerEmbedder("BAAI/bge-m3"))   # multilingual (Vietnamese, …)
 Memory("a.lmem", OpenAIEmbedder("text-embedding-3-small"))
 Memory("a.lmem", VoyageEmbedder("<voyage model>"))

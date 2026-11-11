@@ -73,13 +73,15 @@ class _ProbedDim:
 class SentenceTransformerEmbedder:
     """Local embeddings via `sentence-transformers` (``pip install 'linkingmem-agent[local]'``).
 
-    Defaults to ``all-MiniLM-L6-v2`` (384-d, small, English). For Vietnamese or
-    other languages use e.g. ``"BAAI/bge-m3"``.
+    Defaults to ``BAAI/bge-small-en-v1.5`` (384-d, ~130 MB, English): on the
+    LoCoMo retrieval benchmark it beats ``all-MiniLM-L6-v2`` by +0.14 evidence
+    recall@10 at the same size (docs/plan/benchmark.md). For Vietnamese or other
+    languages use ``"BAAI/bge-m3"`` (1024-d, multilingual).
     """
 
     def __init__(
         self,
-        model: str = "sentence-transformers/all-MiniLM-L6-v2",
+        model: str = "BAAI/bge-small-en-v1.5",
         *,
         device: str | None = None,
         batch_size: int = 32,

@@ -287,7 +287,7 @@ mem.consolidate(scope={"user_id": "u1"})
 ### Phase 4 notes (shipped)
 
 - Package `sdk/python` → `linkingmem-agent` (pure Python, depends on `linkingmem`).
-  Extras: `[local]` SentenceTransformers (default embedder, `all-MiniLM-L6-v2`),
+  Extras: `[local]` SentenceTransformers (default embedder `BAAI/bge-small-en-v1.5` — chosen on the LoCoMo retrieval benchmark),
   `[openai]`, `[voyage]`; any object with `name`/`dim`/`embed()` works
   (`embed_query()` optional).
 - `Memory(path | db=, embedder, user_id=, agent_id=, session_id=, ...)`:
@@ -300,8 +300,9 @@ mem.consolidate(scope={"user_id": "u1"})
   never bridge users.
 - Dedup: normalised-text hash (indexed) + cosine ≥ 0.95 against the scope, plus
   intra-batch; duplicates merge importance (max) and metadata.
-- Recall expands only through `mentions` (memory → entity → memory = 1 memory hop);
-  session `next` chains keep time order and are repaired on forget. Score = hybrid
+- Recall expands through `expand=("entities",)` by default (memory → entity → memory
+  = 1 memory hop) and optionally `"session"` (`next` chain, 1 edge = 1 memory hop);
+  session chains keep time order and are repaired on forget. Score = hybrid
   relevance + 0.1·recency (30-day half-life) + 0.1·importance.
 - The embedder name + dim are stored in a config node; mismatches raise
   `EmbedderMismatchError`.

@@ -181,6 +181,31 @@ names and entities in > 5 % of turns dropped; 4,659 links) + `recall(hops=1)`.
 3. Multi-hop and open-domain remain weakest (< 0.4 R@10) — the categories graph
    linking is supposed to fix; this is the baseline Phase 5 must beat.
 
+### 2026-11-11 — Phase 4b-1 follow-up: default embedder + session expansion ($0)
+
+Default embedder switched to `BAAI/bge-small-en-v1.5`. New `recall(expand=…)` option
+`"session"` follows the `next` chain (neighbouring turns, 1 memory hop per edge).
+
+| config (bge-small) | R@5 | R@10 | R@20 | multi-hop R@10 | single-hop R@10 | adversarial R@10 |
+|---|---|---|---|---|---|---|
+| vector | **0.486** | **0.581** | **0.684** | **0.386** | 0.637 | 0.462 |
+| session, seed=k | 0.486 | 0.580 | 0.684 | 0.384 | 0.637 | 0.462 |
+| session, seed=k/2 | 0.423 | 0.573 | 0.667 | 0.330 | 0.649 | **0.601** |
+| entities + session, seed=k/2 | 0.433 | 0.579 | 0.675 | 0.338 | **0.650** | 0.571 |
+| vector + BGE query instruction | 0.479 | 0.585 | 0.681 | — | — | — |
+
+**Takeaways**
+1. At a fixed result budget k, no expansion beats plain vector overall: neighbours help
+   adversarial (+0.14) and single-hop (+0.01) questions but displace multi-hop evidence.
+   Graph links are a *trade*, not a free win, while they compete for the same k slots.
+2. Next idea to test: attach neighbours as extra context *around* the top hits
+   (sentence-window style) instead of competing for k — the metric must then count
+   context tokens, not only k.
+3. The BGE query instruction is neutral here → not used.
+4. Defaults kept: `expand=("entities",)`, `seed_k=k` (≡ vector ranking unless links
+   outscore seeds). Phase 5 (LLM-extracted entities/facts) must beat **R@10 0.581,
+   multi-hop 0.386**.
+
 ### Findings → next optimisations
 
 1. ✅ *(fixed in 2b)* **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter
