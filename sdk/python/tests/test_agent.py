@@ -225,3 +225,23 @@ def test_session_expansion_finds_neighbouring_turns(mem):
     assert max(m.hops for m in two) == 2
     with pytest.raises(ValueError):
         mem.recall("x", expand=["nope"])
+
+
+def test_window_attaches_session_neighbours(mem):
+    turns = ["we adopted a puppy yesterday", "what breed is it", "a golden retriever named Bo",
+             "unrelated chat about taxes"]
+    items = mem.remember_many(turns, session_id="s1")
+    other = mem.remember("puppy training classes start monday", session_id="s2")
+    res = mem.recall("adopted a puppy", k=1, hops=0, window=1)
+    assert res[0].id == items[0].id
+    assert [w.id for w in res[0].window] == [items[1].id]
+    mid = mem.recall("what breed is it", k=1, hops=0, window=1)[0]
+    assert [w.id for w in mid.window] == [items[0].id, items[2].id]
+    assert mem.recall("adopted a puppy", k=1, hops=0)[0].window == ()
+    ctx = mem.context("adopted puppy", k=2, hops=0, window=1)  # hits: turn 0 (s1) + other (s2)
+    blocks = ctx.split("\n---\n")
+    assert len(blocks) == 2, ctx                      # one excerpt per session
+    assert blocks[0].splitlines() == [f"- {turns[0]}", f"- {turns[1]}"]  # time order
+    assert blocks[1] == f"- {other.text}"
+    lines = [l for l in mem.context("adopted puppy breed", k=2, hops=0, window=1).splitlines() if l.startswith("- ")]
+    assert len(lines) == len(set(lines)), "overlapping windows merged, no duplicates"

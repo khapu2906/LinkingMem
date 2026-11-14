@@ -152,6 +152,10 @@ CONFIGS = [
 ]
 
 
+# (k, window): plain top-k vs. smaller k with session neighbours attached
+WINDOWS = [(5, 0), (10, 0), (20, 0), (30, 0), (5, 1), (10, 1), (5, 2), (10, 2), (5, 3)]
+
+
 def build(sample: dict, embedder, root: Path, with_entities: bool, max_df: float) -> tuple[Memory, int]:
     conv = sample["conversation"]
     speakers = {conv["speaker_a"].split()[0], conv["speaker_b"].split()[0]}
@@ -201,6 +205,8 @@ def main() -> None:
     # results[config][k] → list of (category, recall, all_hit)
     results: dict[str, dict[int, list[tuple[int, float, bool]]]] = defaultdict(lambda: defaultdict(list))
     latency: dict[str, list[float]] = defaultdict(list)
+    # wresults[(k, w)] → list of (category, recall, all_hit, context turns, context words)
+    wresults: dict[tuple[int, int], list[tuple[int, float, bool, int, int]]] = defaultdict(list)
     stats = Counter()
     with tempfile.TemporaryDirectory() as tmp:
         for sample in data:
@@ -226,6 +232,12 @@ def main() -> None:
                         latency[name].append(time.perf_counter() - t)
                         ids = {m.metadata.get("dia_id") for m in got}
                         results[name][k].append((q["category"], len(ev & ids) / len(ev), ev <= ids))
+                for k, w in WINDOWS:
+                    got = dbs[False].recall(q["question"], k=k, hops=0, window=w)
+                    ctx = {m.metadata.get("dia_id"): m.text for g in got for m in (g, *g.window)}
+                    words = sum(len(t.split()) for t in ctx.values())
+                    ids = set(ctx)
+                    wresults[(k, w)].append((q["category"], len(ev & ids) / len(ev), ev <= ids, len(ctx), words))
             for m in dbs.values():
                 m.close()
             print(f"  {sample['sample_id']}: done", file=sys.stderr)
@@ -267,6 +279,17 @@ def main() -> None:
             r, _, n = agg(results[name][kmid], (c,))
             cells.append(f"{r:.3f} ({n})")
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    lines += ["", "### Context budget — top-k vs. top-k + session window (categories 1–4)", "",
+              "| k | window | avg turns in context | avg words | evidence recall | all-evidence hit | multi-hop recall |",
+              "|---|---|---|---|---|---|---|"]
+    for k, w in WINDOWS:
+        rows = [r for r in wresults[(k, w)] if r[0] in MAIN]
+        mh = [r for r in rows if r[0] == 1]
+        lines.append(
+            f"| {k} | {w} | {statistics.fmean(r[3] for r in rows):.1f} | {statistics.fmean(r[4] for r in rows):.0f} | "
+            f"{statistics.fmean(r[1] for r in rows):.3f} | {statistics.fmean(r[2] for r in rows):.3f} | "
+            f"{statistics.fmean(r[1] for r in mh):.3f} |"
+        )
     report = "\n".join(lines)
     print(report)
 

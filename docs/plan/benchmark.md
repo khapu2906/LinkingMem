@@ -206,6 +206,25 @@ Default embedder switched to `BAAI/bge-small-en-v1.5`. New `recall(expand=…)` 
    outscore seeds). Phase 5 (LLM-extracted entities/facts) must beat **R@10 0.581,
    multi-hop 0.386**.
 
+### 2026-11-14 — Phase 4b-1 follow-up 2: sentence-window (`recall(window=n)`) ($0)
+
+New: `recall(window=n)` attaches up to n session-neighbours around each hit
+(`item.window`, merged excerpts in `context()`) — context that does not compete
+for the k result slots. Compared against plain top-k **at equal word budget**:
+
+| context budget | plain top-k | top-k + window |
+|---|---|---|
+| ~520–550 words | k=20 → **R 0.684** | k=5, w=2 → R 0.664 |
+| ~680–790 words | k=30 → **R 0.734** (multi-hop 0.570) | k=10, w=1 → R 0.675; k=5, w=3 → 0.674 |
+| ~1050 words | (k≈40 extrapolated ≥ 0.75) | k=10, w=2 → R 0.750 (multi-hop 0.529) |
+
+**Takeaway:** on LoCoMo, at a fixed word budget, plain larger k beats windowing —
+evidence is scattered across sessions, while windows add near-duplicate
+neighbours. Keep `window=` as a coherence feature for prompt context (dialogue
+excerpts read better than isolated turns — to be tested in 4b-2 answer accuracy),
+not as a retrieval win. Graph/window ideas exhausted without an LLM; next gains:
+LLM-extracted entities/facts (Phase 5) and answer-level eval (4b-2).
+
 ### Findings → next optimisations
 
 1. ✅ *(fixed in 2b)* **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter

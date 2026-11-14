@@ -21,7 +21,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -62,6 +62,9 @@ class MemoryItem:
     hops: int = 0
     #: What ``remember`` did: added a new memory or merged into a duplicate.
     event: Event | None = None
+    #: Neighbouring memories of the same session (time order, excluding this
+    #: one) when ``recall(window=n)`` is used.
+    window: tuple[MemoryItem, ...] = ()
 
     @property
     def via_graph(self) -> bool:
@@ -384,11 +387,16 @@ class Memory:
         where: lm.Filter | Mapping[str, Any] | None = None,
         min_score: float | None = None,
         scoring: str | tuple[float, float, float] = "balanced",
+        window: int = 0,
         user_id: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
     ) -> list[MemoryItem]:
         """Most relevant memories for ``query``.
+
+        ``window=n`` attaches up to ``n`` memories before and after each result
+        from the same session (``item.window``) — extra context around a hit
+        that does not compete for the ``k`` result slots.
 
         ``seed_k`` direct vector matches (default ``k``) are expanded ``hops``
         memory-to-memory steps (0 = pure vector search) along the link types in
@@ -441,19 +449,60 @@ class Memory:
                 if min_score is not None and score < min_score:
                     continue
                 out.append(self._item(node, score=score, similarity=sim, hops=mem_hops))
-        out.sort(key=lambda m: m.score, reverse=True)
-        return out[:k]
+            out.sort(key=lambda m: m.score, reverse=True)
+            out = out[:k]
+            if window > 0:
+                out = [replace(m, window=self._window(rx, m.id, window)) for m in out]
+        return out
+
+    def _window(self, rx: lm.ReadTransaction, nid: int, n: int) -> tuple[MemoryItem, ...]:
+        def walk(start: int, direction: str) -> list[MemoryItem]:
+            found, cur = [], start
+            for _ in range(n):
+                nxt = [e for e in rx.edges(cur, direction) if e.label == "next"]
+                if not nxt:
+                    break
+                cur = nxt[0].src if direction == "in" else nxt[0].dst
+                node = rx.get_node(cur)
+                if node is None or node.label != MEMORY:
+                    break
+                found.append(self._item(node))
+            return found
+
+        return (*reversed(walk(nid, "in")), *walk(nid, "out"))
 
     def context(self, query: str, *, k: int = 5, max_chars: int | None = 2000, **kwargs: Any) -> str:
-        """Recalled memories formatted as a bullet list for an LLM prompt."""
+        """Recalled memories formatted as a bullet list for an LLM prompt.
+
+        With ``window=n`` each hit is shown inside its surrounding session
+        excerpt; overlapping excerpts are merged and kept in time order.
+        """
+        results = self.recall(query, k=k, **kwargs)
+        if not any(m.window for m in results):
+            blocks = [[m] for m in results]
+        else:
+            # merge overlapping windows, rank blocks by their best hit
+            blocks, seen = [], {}
+            for m in results:
+                ids = [x.id for x in m.window] + [m.id]
+                hit = next((seen[i] for i in ids if i in seen), None)
+                members = {x.id: x for x in (*m.window, m)}
+                if hit is None:
+                    blocks.append(members)
+                    hit = len(blocks) - 1
+                else:
+                    blocks[hit].update(members)
+                for i in members:
+                    seen[i] = hit
+            blocks = [sorted(b.values(), key=lambda x: (x.created_at, x.id)) for b in blocks]
         lines, total = [], 0
-        for m in self.recall(query, k=k, **kwargs):
-            line = f"- {m.text}"
-            if max_chars is not None and total + len(line) > max_chars:
+        for block in blocks:
+            text = "\n".join(f"- {m.text}" for m in block)
+            if max_chars is not None and total + len(text) > max_chars:
                 break
-            lines.append(line)
-            total += len(line) + 1
-        return "\n".join(lines)
+            lines.append(text)
+            total += len(text) + 1
+        return "\n".join(lines) if all(len(b) == 1 for b in blocks) else "\n---\n".join(lines)
 
     @staticmethod
     def _filter_from_dict(d: Mapping[str, Any]) -> lm.Filter:
