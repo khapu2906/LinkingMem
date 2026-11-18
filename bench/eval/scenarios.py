@@ -141,7 +141,7 @@ def run_lang(data: dict, lang: str, embedder, tmp: Path) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--embedder", default="BAAI/bge-small-en-v1.5")
+    ap.add_argument("--embedder", default="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
     ap.add_argument("--data", type=Path, default=HERE / "scenarios" / "v1.json")
     ap.add_argument("--verbose", action="store_true", help="print misses and per-pair details")
     args = ap.parse_args()

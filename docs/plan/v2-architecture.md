@@ -287,7 +287,7 @@ mem.consolidate(scope={"user_id": "u1"})
 ### Phase 4 notes (shipped)
 
 - Package `sdk/python` → `linkingmem-agent` (pure Python, depends on `linkingmem`).
-  Extras: `[local]` SentenceTransformers (default embedder `BAAI/bge-small-en-v1.5` — chosen on the LoCoMo retrieval benchmark),
+  Extras: `[local]` SentenceTransformers (default embedder `paraphrase-multilingual-MiniLM-L12-v2` — Vietnamese + English, chosen on the bilingual scenario + LoCoMo benchmarks),
   `[openai]`, `[voyage]`; any object with `name`/`dim`/`embed()` works
   (`embed_query()` optional).
 - `Memory(path | db=, embedder, user_id=, agent_id=, session_id=, ...)`:

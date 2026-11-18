@@ -228,7 +228,7 @@ LLM-extracted entities/facts (Phase 5) and answer-level eval (4b-2).
 ### 2026-11-19 — Tier B: bilingual feature scenarios ($0)
 
 `sdk/python/.venv/bin/python -I bench/eval/scenarios.py [--embedder …] [--verbose]` ·
-project-owned set `bench/eval/scenarios/v1.json` (draft, **needs human review**):
+project-owned set `bench/eval/scenarios/v1.json` (reviewed 2026-11-19):
 20-fact bank + 20 paraphrased questions + 8 unanswerable, 6 knowledge updates,
 another user's bank (scope), 10 dedup pairs — each in English and Vietnamese.
 
@@ -248,7 +248,8 @@ another user's bank (scope), 10 dedup pairs — each in English and Vietnamese.
    Contradiction-aware merging needs an LLM (Phase 5).
 2. **Vietnamese needs a multilingual embedder**: the English bge-small is near-random on
    Vietnamese (recall@1 0.25, abstention AUC 0.44). Multilingual-MiniLM: 0.85 / 0.94, at
-   −0.07 LoCoMo R@10 in English. Default choice is a product decision (pending).
+   −0.07 LoCoMo R@10 in English. **Decision (2026-11-19): multilingual-MiniLM is the default**;
+   English-only users can pass `BAAI/bge-small-en-v1.5`.
 3. **Abstention is feasible from similarity alone** with a matching embedder (AUC ≥ 0.94):
    a per-embedder `min_score` can drop "nothing relevant" recalls.
 4. **Knowledge updates are not solved by recency** (0.50–0.83): the old fact often matches

@@ -38,8 +38,8 @@ mem.forget(older_than=90 * 24 * 3600)               # TTL cleanup in scope
 ```python
 from linkingmem_agent import Memory, SentenceTransformerEmbedder, OpenAIEmbedder, VoyageEmbedder, FunctionEmbedder
 
-Memory("a.lmem")                                              # default: BAAI/bge-small-en-v1.5 (English)
-Memory("a.lmem", SentenceTransformerEmbedder("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"))  # Vietnamese & 50+ languages
+Memory("a.lmem")                                              # default: multilingual MiniLM (en, vi, 50+ languages)
+Memory("a.lmem", SentenceTransformerEmbedder("BAAI/bge-small-en-v1.5"))  # English-only: stronger on English
 Memory("a.lmem", OpenAIEmbedder("text-embedding-3-small"))
 Memory("a.lmem", VoyageEmbedder("<voyage model>"))
 Memory("a.lmem", FunctionEmbedder(my_fn, dim=768, name="my-model"))

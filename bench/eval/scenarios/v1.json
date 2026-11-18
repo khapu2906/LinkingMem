@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "status": "draft — authored by Claude, needs human review before results are treated as golden",
+  "status": "reviewed — authored by Claude, approved by the project owner on 2026-11-19",
   "license": "project-owned, may be redistributed with LinkingMem",
   "bank": [
     {"en": "User is allergic to peanuts.", "vi": "Người dùng bị dị ứng đậu phộng.", "entities": ["peanuts"]},

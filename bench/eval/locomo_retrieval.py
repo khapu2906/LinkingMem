@@ -188,7 +188,7 @@ def build(sample: dict, embedder, root: Path, with_entities: bool, max_df: float
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", type=Path, default=HERE / "data" / "locomo10.json")
-    ap.add_argument("--embedder", default="BAAI/bge-small-en-v1.5")
+    ap.add_argument("--embedder", default="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
     ap.add_argument("--query-prompt", default=None, help="instruction prepended to queries (e.g. for BGE)")
     ap.add_argument("--ks", default="5,10,20")
     ap.add_argument("--max-df", type=float, default=0.05, help="drop entities in more than this share of turns")
