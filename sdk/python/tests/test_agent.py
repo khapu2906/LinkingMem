@@ -67,15 +67,24 @@ def test_dedup_exact_semantic_and_batch(mem):
     b = mem.remember("  user PREFERS black   coffee ", importance=0.9, metadata={"k": 1})
     assert b.event == "duplicate" and b.id == a.id
     assert b.importance == pytest.approx(0.9) and b.metadata == {"k": 1}
+    # default "exact": same meaning but different text is kept (no silent data loss)
     c = mem.remember("black coffee user prefers")  # same words → cosine 1.0
+    assert c.event == "added" and mem.count() == 2
+    mem.forget(c.id)
+    # opt-in "semantic" merges it
+    c = mem.remember("black coffee user prefers", dedup="semantic")
     assert c.event == "duplicate" and c.id == a.id
     assert mem.count() == 1
-    d = mem.remember("User prefers black coffee", dedup=False)
+    d = mem.remember("User prefers black coffee", dedup="off")
     assert d.event == "added" and mem.count() == 2
+    with pytest.raises(ValueError):
+        mem.remember("x", dedup=True)
 
-    batch = mem.remember_many(["Milo is the dog", "the dog is Milo", "Milo likes walks"])
-    assert [x.event for x in batch] == ["added", "duplicate", "added"]
-    assert batch[1].id == batch[0].id
+    batch = mem.remember_many(["Milo is the dog", "the dog is Milo", "Milo likes walks", "MILO is the dog"])
+    assert [x.event for x in batch] == ["added", "added", "added", "duplicate"]
+    assert batch[3].id == batch[0].id
+    sem = mem.remember_many(["Bo is the cat", "the cat is Bo"], dedup="semantic")
+    assert [x.event for x in sem] == ["added", "duplicate"]
 
 
 def test_dedup_is_per_scope(mem):
@@ -180,8 +189,8 @@ def test_kinds_list_and_context(mem):
 
 def test_recency_breaks_ties(mem):
     now = time.time()
-    old = mem.remember("meeting notes project apollo", created_at=now - 365 * 86400, dedup=False)
-    new = mem.remember("meeting notes project apollo", created_at=now, dedup=False)
+    old = mem.remember("meeting notes project apollo", created_at=now - 365 * 86400, dedup="off")
+    new = mem.remember("meeting notes project apollo", created_at=now, dedup="off")
     res = mem.recall("meeting notes project apollo", k=2, hops=0)
     assert [r.id for r in res] == [new.id, old.id]
 

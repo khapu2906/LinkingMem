@@ -225,6 +225,36 @@ excerpts read better than isolated turns — to be tested in 4b-2 answer accurac
 not as a retrieval win. Graph/window ideas exhausted without an LLM; next gains:
 LLM-extracted entities/facts (Phase 5) and answer-level eval (4b-2).
 
+### 2026-11-19 — Tier B: bilingual feature scenarios ($0)
+
+`sdk/python/.venv/bin/python -I bench/eval/scenarios.py [--embedder …] [--verbose]` ·
+project-owned set `bench/eval/scenarios/v1.json` (draft, **needs human review**):
+20-fact bank + 20 paraphrased questions + 8 unanswerable, 6 knowledge updates,
+another user's bank (scope), 10 dedup pairs — each in English and Vietnamese.
+
+| check | bge-small-en-v1.5 en | vi | multilingual-MiniLM-L12 en | vi |
+|---|---|---|---|---|
+| paraphrase recall@1 / @3 | 0.85 / 1.00 | **0.25 / 0.45** | 0.90 / 1.00 | 0.85 / 0.95 |
+| abstention AUC | 0.99 | **0.44** | 1.00 | 0.94 |
+| newer fact ranked first (n=6) | 0.83 | 0.67 | 0.50 | 0.67 |
+| scope leaks (graph + window on) | 0 / 56 | 0 / 56 | 0 / 56 | 0 / 56 |
+| wrong merges @ dedup 0.95 | **1** | **3** | 0 | 0 |
+| LoCoMo R@10 (English) | **0.581** | — | 0.511 | — |
+
+**Takeaways**
+1. **Semantic dedup loses data**: bge-small scores "thích / không thích cà phê đen" 0.983,
+   "con gái / con trai" 0.988, "14 June / 14 July" 0.967 — all merged at 0.95.
+   → default changed to `dedup="exact"`; `"semantic"` is opt-in with a warning.
+   Contradiction-aware merging needs an LLM (Phase 5).
+2. **Vietnamese needs a multilingual embedder**: the English bge-small is near-random on
+   Vietnamese (recall@1 0.25, abstention AUC 0.44). Multilingual-MiniLM: 0.85 / 0.94, at
+   −0.07 LoCoMo R@10 in English. Default choice is a product decision (pending).
+3. **Abstention is feasible from similarity alone** with a matching embedder (AUC ≥ 0.94):
+   a per-embedder `min_score` can drop "nothing relevant" recalls.
+4. **Knowledge updates are not solved by recency** (0.50–0.83): the old fact often matches
+   the query better. Needs supersede links / conflict resolution (Phase 5).
+5. Scope isolation held in every configuration (0 leaks).
+
 ### Findings → next optimisations
 
 1. ✅ *(fixed in 2b)* **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter

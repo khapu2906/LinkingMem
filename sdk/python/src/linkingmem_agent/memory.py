@@ -38,6 +38,12 @@ SCHEMA_VERSION = 1
 INDEXED = (*SCOPE_KEYS, "created_at", "hash", "kind")
 
 Event = Literal["added", "duplicate", "updated"]
+#: "exact": merge only identical text (after case/whitespace/Unicode
+#: normalisation) — safe default. "semantic": also merge when cosine similarity
+#: ≥ ``dedup_threshold`` — embeddings cannot tell "likes" from "dislikes" or
+#: "June" from "July" (bench/eval/scenarios.py), so this can drop real facts.
+#: "off": always store.
+Dedup = Literal["exact", "semantic", "off"]
 
 
 class EmbedderMismatchError(lm.LinkingMemError):
@@ -223,13 +229,13 @@ class Memory:
         metadata: Mapping[str, Any] | None = None,
         entities: Iterable[str] | None = None,
         created_at: float | None = None,
-        dedup: bool = True,
+        dedup: Dedup = "exact",
         user_id: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
     ) -> MemoryItem:
-        """Store one memory. Near-duplicates in the same scope are merged
-        (``event == "duplicate"``) instead of stored twice."""
+        """Store one memory. Duplicates in the same scope are merged
+        (``event == "duplicate"``) instead of stored twice — see ``Dedup``."""
         item = {"text": text, "kind": kind, "importance": importance, "metadata": metadata,
                 "entities": entities, "created_at": created_at}
         return self.remember_many([item], dedup=dedup, user_id=user_id, agent_id=agent_id, session_id=session_id)[0]
@@ -238,7 +244,7 @@ class Memory:
         self,
         items: Iterable[str | Mapping[str, Any]],
         *,
-        dedup: bool = True,
+        dedup: Dedup = "exact",
         user_id: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
@@ -246,6 +252,9 @@ class Memory:
         """Store many memories in one transaction with one embedding batch.
         Items are strings or dicts with ``text`` and optional ``kind``,
         ``importance``, ``metadata``, ``entities``, ``created_at``."""
+        if dedup not in ("exact", "semantic", "off"):
+            raise ValueError("dedup must be 'exact', 'semantic' or 'off'")
+        semantic = dedup == "semantic"
         rows = [{"text": i} if isinstance(i, str) else dict(i) for i in items]
         for r in rows:
             if not isinstance(r.get("text"), str) or not r["text"].strip():
@@ -257,29 +266,31 @@ class Memory:
         vectors = [_as_list(v) for v in self.embedder.embed([r["text"] for r in rows])]
         units = [_unit(v) for v in vectors]
 
-        # Semantic dedup against committed memories uses a snapshot taken before
-        # the write; duplicates inside this batch are caught by `accepted`.
+        # Dedup against committed memories uses a snapshot taken before the
+        # write; duplicates inside this batch are caught by `accepted`.
+        hashes = [_hash(r["text"]) for r in rows]
         dup_of: list[int | None] = [None] * len(rows)
-        if dedup:
+        if dedup != "off":
             with self._db.read() as rx:
                 owner_filter = self._filter(owner)
-                for i, r in enumerate(rows):
-                    same = rx.find_nodes(owner_filter & F.eq("hash", _hash(r["text"])))
+                for i in range(len(rows)):
+                    same = rx.find_nodes(owner_filter & F.eq("hash", hashes[i]))
                     if same:
                         dup_of[i] = same[0].id
                         continue
-                    hit = rx.search(SPACE, vectors[i], k=1, filter=owner_filter)
-                    if hit and hit[0].similarity >= self.dedup_threshold:
-                        dup_of[i] = hit[0].node
+                    if semantic:
+                        hit = rx.search(SPACE, vectors[i], k=1, filter=owner_filter)
+                        if hit and hit[0].similarity >= self.dedup_threshold:
+                            dup_of[i] = hit[0].node
 
         out: list[MemoryItem] = []
-        accepted: list[tuple[int, list[float]]] = []  # (node id, unit vector) added in this batch
+        accepted: list[tuple[int, list[float], str]] = []  # (node id, unit vector, hash) added in this batch
         now = time.time()
         with self._db.write() as tx:
             for i, r in enumerate(rows):
-                if dedup and dup_of[i] is None:
-                    for nid, u in accepted:
-                        if _dot(u, units[i]) >= self.dedup_threshold:
+                if dedup != "off" and dup_of[i] is None:
+                    for nid, u, h in accepted:
+                        if h == hashes[i] or (semantic and _dot(u, units[i]) >= self.dedup_threshold):
                             dup_of[i] = nid
                             break
                 names = list(r.get("entities") or (self.extractor(r["text"]) if self.extractor else []))
@@ -310,7 +321,7 @@ class Memory:
                 self._link_entities(tx, nid, names, owner)
                 if "session_id" in scope:
                     self._chain_session(tx, nid, scope)
-                accepted.append((nid, units[i]))
+                accepted.append((nid, units[i], hashes[i]))
                 out.append(self._item(tx.get_node(nid), event="added"))
         return out
 

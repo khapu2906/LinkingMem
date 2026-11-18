@@ -28,8 +28,8 @@ mem.remember_many(
     ],
     session_id="2026-11-01",
 )
-dup = mem.remember("alice prefers black coffee with no sugar", session_id="2026-11-08")
-print(f"near-duplicate merged instead of stored twice: event={dup.event!r}, id={dup.id}")
+dup = mem.remember("  alice prefers BLACK coffee, no sugar", session_id="2026-11-08")
+print(f"duplicate merged instead of stored twice: event={dup.event!r}, id={dup.id}")
 
 # Another user's memories never leak into Alice's recall.
 mem.scoped(user_id="bob").remember("Bob loves sweet milk tea", entities=["tea"])

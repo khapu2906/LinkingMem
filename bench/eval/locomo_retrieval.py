@@ -181,7 +181,7 @@ def build(sample: dict, embedder, root: Path, with_entities: bool, max_df: float
                 "metadata": {"dia_id": t["dia_id"]},
                 "entities": e,
             })
-        mem.remember_many(items, session_id=f"session_{n}", dedup=False)
+        mem.remember_many(items, session_id=f"session_{n}", dedup="off")
     return mem, n_links
 
 
