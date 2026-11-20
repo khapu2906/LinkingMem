@@ -61,8 +61,17 @@ JUDGE_SYSTEM = (
 
 # ── OpenAI-compatible client (stdlib only) ───────────────────────────────────
 
+_QUOTA = re.compile(r"quota|rate.?limit", re.I)  # often per-minute: wait, then retry a few times
+_FATAL = re.compile(r"insufficient|balance|credit", re.I)  # out of money: stop now
+QUOTA_WAITS = 4
+
+
+class FatalAPIError(RuntimeError):
+    """Quota / balance exhausted: retrying will not help, stop the whole run."""
+
+
 class Client:
-    def __init__(self, base_url: str, api_key: str, cache_path: Path, concurrency: int):
+    def __init__(self, base_url: str, api_key: str, cache_path: Path, concurrency: int, rpm: float = 0):
         self.base_url, self.api_key = base_url.rstrip("/"), api_key
         self.cache_path = cache_path
         self.cache: dict[str, dict] = {}
@@ -74,6 +83,9 @@ class Client:
         self.sem = threading.Semaphore(concurrency)
         self.stats = Counter()
         self.models = Counter()
+        self.abort = threading.Event()
+        self.interval = 60.0 / rpm if rpm > 0 else 0.0
+        self.next_slot = 0.0
 
     def chat(self, model: str, system: str, user: str, max_tokens: int) -> str:
         body = {
@@ -87,6 +99,8 @@ class Client:
         with self.lock:
             hit = self.cache.get(key)
         if hit is None:
+            if self.abort.is_set():
+                raise FatalAPIError("run aborted")
             hit = self._post(body)
             with self.lock:
                 self.cache[key] = hit
@@ -105,8 +119,9 @@ class Client:
 
     def _post(self, body: dict) -> dict:
         data = json.dumps(body).encode()
-        delay = 2.0
-        for attempt in range(6):
+        delay, quota_waits = 2.0, 0
+        for attempt in range(6 + QUOTA_WAITS):
+            self._throttle()
             req = urllib.request.Request(
                 f"{self.base_url}/chat/completions", data=data,
                 headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
@@ -118,16 +133,34 @@ class Client:
                     return resp
                 err = resp.get("error", resp)
             except urllib.error.HTTPError as e:
-                err = f"HTTP {e.code}: {e.read()[:200]!r}"
+                err = f"HTTP {e.code}: {e.read()[:300]!r}"
                 if e.code not in (408, 409, 429) and e.code < 500:
                     raise RuntimeError(err) from e
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
                 err = repr(e)
+            if _FATAL.search(str(err)) or (_QUOTA.search(str(err)) and quota_waits >= QUOTA_WAITS):
+                self.abort.set()
+                raise FatalAPIError(str(err))
             with self.lock:
                 self.stats["retries"] += 1
+            if _QUOTA.search(str(err)):
+                quota_waits += 1
+                print(f"  quota hit, waiting 65s ({quota_waits}/{QUOTA_WAITS})", file=sys.stderr)
+                time.sleep(65)
+                continue
             time.sleep(delay)
             delay *= 2
         raise RuntimeError(f"giving up after retries: {err}")
+
+    def _throttle(self) -> None:
+        if not self.interval:
+            return
+        with self.lock:
+            now = time.monotonic()
+            wait = self.next_slot - now
+            self.next_slot = max(now, self.next_slot) + self.interval
+        if wait > 0:
+            time.sleep(wait)
 
 
 # ── scoring ──────────────────────────────────────────────────────────────────
@@ -169,6 +202,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--configs", default="k10,k10w1", help="comma list of k<K>[w<W>], e.g. k10,k20,k10w1")
     ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--rpm", type=float, default=0, help="max requests per minute (0 = unlimited)")
     ap.add_argument("--data", type=Path, default=HERE / "data" / "locomo10.json")
     ap.add_argument("--out", type=Path, default=HERE / "results")
     args = ap.parse_args()
@@ -199,7 +233,7 @@ def main() -> None:
     needed = sorted({si for si, _ in sample})
 
     args.out.mkdir(parents=True, exist_ok=True)
-    client = Client(base_url, api_key, args.out / "qa_cache.jsonl", args.concurrency)
+    client = Client(base_url, api_key, args.out / "qa_cache.jsonl", args.concurrency, args.rpm)
     embedder = CachedEmbedder(SentenceTransformerEmbedder(args.embedder))
     print(f"{len(sample)} questions from {len(needed)} conversations · answer={args.model} judge={judge_model} "
           f"· embedder={embedder.name}", file=sys.stderr)
@@ -225,11 +259,16 @@ def main() -> None:
             ok = bool(re.search(r"\bCORRECT\b", verdict.upper())) and not re.search(r"\bWRONG\b", verdict.upper())
             return (name, q["category"], ok, token_f1(pred, gold), words, q["question"], gold, pred)
 
-        with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
-            for i, r in enumerate(ex.map(run, jobs), 1):
-                rows.append(r)
-                if i % 20 == 0:
-                    print(f"  {i}/{len(jobs)}", file=sys.stderr)
+        try:
+            with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+                for i, r in enumerate(ex.map(run, jobs), 1):
+                    rows.append(r)
+                    if i % 20 == 0:
+                        print(f"  {i}/{len(jobs)}", file=sys.stderr)
+        except FatalAPIError as e:
+            for m in dbs.values():
+                m.close()
+            sys.exit(f"stopped after {len(rows)}/{len(jobs)} jobs ({client.stats['calls']} new calls cached): {e}")
         for m in dbs.values():
             m.close()
     elapsed = time.perf_counter() - t0

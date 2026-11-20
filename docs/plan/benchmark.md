@@ -256,6 +256,37 @@ another user's bank (scope), 10 dedup pairs — each in English and Vietnamese.
    the query better. Needs supersede links / conflict resolution (Phase 5).
 5. Scope isolation held in every configuration (0 leaks).
 
+### 2026-11-20 — Phase 4b-2 pilot: LoCoMo answer accuracy (LLM, free-tier router)
+
+`bench/eval/locomo_qa.py --model gemini/gemini-3.5-flash-lite --per-category 20
+--configs k10,k20,k10w1 --rpm 10`. 80 questions (20 each from categories 1–4, seed 7). The
+same model answers and judges. Embedder: multilingual MiniLM. All 480 calls were served by
+the pinned model, with no fallback. Input totalled about 1.6 M tokens: the router adds
+~2.8k tokens to every request.
+
+| config | judge acc | token F1 | ctx words | multi-hop | temporal | open-domain | single-hop | "Not mentioned" |
+|---|---|---|---|---|---|---|---|---|
+| k10   | 0.425 | 0.290 | 262 | 0.35 | 0.45 | 0.35 | 0.55 | 29/80 |
+| k20   | **0.562** | **0.388** | 519 | 0.45 | 0.70 | 0.35 | 0.75 | 22/80 |
+| k10w1 | 0.425 | 0.326 | 758 | 0.45 | 0.35 | 0.25 | 0.65 | 32/80 |
+
+Reading (n=20 per cell, so ±~0.11 per category; only the gaps in the totals are meaningful):
+
+1. **The bottleneck is retrieval, not the answer model.** At k10 the model replies
+   "Not mentioned" to 36% of questions, meaning the evidence never reached the context.
+   Doubling k to 20 lifts accuracy from 0.43 to 0.56, mostly on temporal and single-hop
+   questions. This matches the evidence R@10 of ~0.51 from 4b-1.
+2. **Windows don't pay for themselves.** k10w1 uses 1.5× the context of k20 and scores
+   lower. Neighbour turns dilute the context instead of adding evidence. Keep
+   `window=0` as the default.
+3. **The judge is somewhat lenient.** 14 of 240 answers were marked CORRECT with
+   token-F1 = 0, for example "Necklace with cross and heart" for "religious?". Treat
+   absolute numbers as an upper bound. Compare configs only under the same judge, and
+   use a stronger judge for the next run.
+4. Next steps for higher accuracy: a better embedder or reranker for recall at small k,
+   and LLM-extracted facts (Phase 5) so that one memory carries a whole fact instead of
+   a conversational turn.
+
 ### Findings → next optimisations
 
 1. ✅ *(fixed in 2b)* **Filtered search is the bottleneck** (1% selectivity: 41 QPS). Each candidate's filter
