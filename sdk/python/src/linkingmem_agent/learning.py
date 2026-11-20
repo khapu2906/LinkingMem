@@ -16,9 +16,10 @@ relationships, possessions, health, work, opinions, and changes to any of these.
 
 Rules:
 - Each fact is one short, self-contained sentence that makes sense alone: use names instead of \
-pronouns (say "User" for the person talking to the assistant when no name is given).
-- Resolve relative times ("yesterday", "next month") into absolute dates using the conversation \
-date, and include the date when the timing matters.
+pronouns. When the person talking to the assistant has no name, call them "User" (or the \
+equivalent word in the conversation's language, e.g. "Người dùng").
+- Resolve relative times ("yesterday", "next month", "last year") into absolute dates using the \
+conversation date. Do not attach the conversation date to an event whose time was not stated.
 - State changes explicitly ("User moved from Hanoi to Da Nang", "User no longer eats meat").
 - Skip greetings, small talk, and anything said only by the assistant unless the user confirms it.
 - Write each fact in the language of the conversation.

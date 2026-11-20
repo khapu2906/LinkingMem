@@ -74,9 +74,10 @@ class CachedLLM:
                 reply = self.inner.complete(system, user, max_tokens=max_tokens)
                 break
             except RuntimeError as e:  # per-minute quota on free tiers: wait it out
-                if attempt == 5 or "quota" not in str(e).lower():
+                msg = str(e).lower()
+                if attempt == 5 or ("quota" not in msg and "location is not supported" not in msg):
                     raise
-                print(f"  quota hit, waiting 70s ({attempt + 1}/5)", file=sys.stderr)
+                print(f"  upstream error, waiting 70s ({attempt + 1}/5): {msg[:80]}", file=sys.stderr)
                 time.sleep(70)
         self.calls += 1
         self.cache[key] = reply

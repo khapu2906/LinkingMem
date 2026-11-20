@@ -64,6 +64,8 @@ JUDGE_SYSTEM = (
 _QUOTA = re.compile(r"quota|rate.?limit", re.I)  # often per-minute: wait, then retry a few times
 _FATAL = re.compile(r"insufficient|balance|credit", re.I)  # out of money: stop now
 QUOTA_WAITS = 4
+# router-side errors that come back as 4xx but succeed on retry (another upstream key / region)
+_TRANSIENT = re.compile(r"location is not supported", re.I)
 
 
 class FatalAPIError(RuntimeError):
@@ -134,7 +136,7 @@ class Client:
                 err = resp.get("error", resp)
             except urllib.error.HTTPError as e:
                 err = f"HTTP {e.code}: {e.read()[:300]!r}"
-                if e.code not in (408, 409, 429) and e.code < 500:
+                if e.code not in (408, 409, 429) and e.code < 500 and not _TRANSIENT.search(err):
                     raise RuntimeError(err) from e
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
                 err = repr(e)
