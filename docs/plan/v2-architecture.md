@@ -307,6 +307,25 @@ mem.consolidate(scope={"user_id": "u1"})
 - The embedder name + dim are stored in a config node; mismatches raise
   `EmbedderMismatchError`.
 
+### Phase 5 notes (in progress)
+
+- `Memory(llm=...)`. The `LLM` protocol is `name` + `complete(system, user, *, max_tokens)`.
+  Adapters: `OpenAICompatibleLLM` (stdlib HTTP, any `/chat/completions`), `AnthropicLLM`
+  (`[anthropic]` extra), `FunctionLLM`.
+- `learn(content | chat, created_at=, keep_raw=, candidates=5)` makes two calls:
+  1. **Extract** self-contained facts with entities and importance (prompt in `learning.py`).
+  2. **Reconcile** every new fact against the top-`candidates` similar *active* facts in
+     the owner scope, choosing `add` / `update` / `skip`. Exact-text duplicates are skipped
+     without calling the LLM. The model sees only numbered candidates, and unknown numbers
+     are dropped.
+- Facts are `kind="fact"` memories, not chained into the session timeline.
+- An update stores the new fact, sets `superseded_by` and `valid_to` on the old one, and
+  adds an edge `new -supersedes-> old`. `recall` and `list` hide superseded facts unless
+  `include_superseded=True`. `history(id)` returns the version chain. Deleting the newer
+  version un-supersedes the old one.
+- `keep_raw=True` stores the content as an episodic memory linked by `fact -derived_from-> episode`.
+- Still open: `consolidate()` (merge or summarise clusters of facts), importance decay.
+
 ## 6. Open questions
 
 - Vectors inside redb (current) vs sidecar mmap file — snapshot load is already 0.13 s at 50k; revisit at ≥ 1M.

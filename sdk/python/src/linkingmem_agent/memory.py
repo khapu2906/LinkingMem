@@ -8,6 +8,11 @@ Graph layout (all inside one `.lmem` file):
 - ``entity`` nodes (unique per scope + name), linked ``memory -mentions-> entity``.
 - ``session`` nodes track the last memory of a session; consecutive memories in
   a session are linked ``prev -next-> new``.
+- ``learn`` (needs an LLM) stores extracted facts as ``kind="fact"`` memories.
+  A fact that replaces older ones links ``new -supersedes-> old`` and marks the
+  old memory ``superseded_by``; superseded memories are kept as history but
+  hidden from recall / list. ``fact -derived_from-> episode`` when the raw
+  content is kept.
 
 Recall = vector search (scope-filtered) → graph expansion through shared
 entities and/or session neighbours → re-rank with recency and importance.
@@ -29,6 +34,8 @@ import linkingmem as lm
 from linkingmem import Filter as F
 
 from .embedders import Embedder, default_embedder, embed_query
+from .learning import LearnResult, extract_facts, format_content, reconcile
+from .llms import LLM
 
 SCOPE_KEYS = ("user_id", "agent_id", "session_id")
 SPACE = "text"
@@ -36,6 +43,7 @@ MEMORY, ENTITY, SESSION, CONFIG = "memory", "entity", "session", "config"
 CONFIG_KEY = "__linkingmem_agent__/config"
 SCHEMA_VERSION = 1
 INDEXED = (*SCOPE_KEYS, "created_at", "hash", "kind")
+SUPERSEDED = "superseded_by"
 
 Event = Literal["added", "duplicate", "updated"]
 #: "exact": merge only identical text (after case/whitespace/Unicode
@@ -71,6 +79,8 @@ class MemoryItem:
     #: Neighbouring memories of the same session (time order, excluding this
     #: one) when ``recall(window=n)`` is used.
     window: tuple[MemoryItem, ...] = ()
+    #: Id of the memory that replaced this one (``learn`` conflict update).
+    superseded_by: int | None = None
 
     @property
     def via_graph(self) -> bool:
@@ -125,6 +135,7 @@ class Memory:
         recency_weight: float = 0.1,
         importance_weight: float = 0.1,
         extractor: Callable[[str], Iterable[str]] | None = None,
+        llm: LLM | None = None,
         db: lm.Database | None = None,
         **open_options: Any,
     ) -> None:
@@ -139,6 +150,7 @@ class Memory:
         self.recency_weight = recency_weight
         self.importance_weight = importance_weight
         self.extractor = extractor
+        self.llm = llm
         self._init_schema()
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -215,6 +227,7 @@ class Memory:
             updated_at=float(p["updated_at"]),
             metadata=p.get("metadata") or {},
             scope={k: p[k] for k in SCOPE_KEYS if k in p},
+            superseded_by=p.get(SUPERSEDED),
             **extra,
         )
 
@@ -307,23 +320,142 @@ class Memory:
                     out.append(self._item(tx.get_node(target), event="duplicate"))
                     continue
                 ts = float(r["created_at"]) if r.get("created_at") is not None else now
-                props = {
-                    "text": r["text"],
-                    "kind": r.get("kind", "episodic"),
-                    "importance": float(r.get("importance", 0.5)),
-                    "created_at": ts,
-                    "updated_at": ts,
-                    "hash": _hash(r["text"]),
-                    "metadata": dict(r.get("metadata") or {}),
-                    **scope,
-                }
-                nid = tx.insert_node(MEMORY, props, vectors={SPACE: vectors[i]})
-                self._link_entities(tx, nid, names, owner)
-                if "session_id" in scope:
-                    self._chain_session(tx, nid, scope)
+                nid = self._insert(tx, r, vectors[i], ts, names, scope)
                 accepted.append((nid, units[i], hashes[i]))
                 out.append(self._item(tx.get_node(nid), event="added"))
         return out
+
+    def _insert(
+        self, tx: lm.WriteTransaction, r: Mapping[str, Any], vector: list[float], ts: float,
+        names: Iterable[str], scope: Mapping[str, str], chain: bool = True,
+    ) -> int:
+        props = {
+            "text": r["text"],
+            "kind": r.get("kind", "episodic"),
+            "importance": float(r.get("importance", 0.5)),
+            "created_at": ts,
+            "updated_at": ts,
+            "hash": _hash(r["text"]),
+            "metadata": dict(r.get("metadata") or {}),
+            **scope,
+        }
+        nid = tx.insert_node(MEMORY, props, vectors={SPACE: vector})
+        self._link_entities(tx, nid, names, self._owner(scope))
+        if chain and "session_id" in scope:
+            self._chain_session(tx, nid, scope)
+        return nid
+
+    # ── learning (LLM) ───────────────────────────────────────────────────────
+
+    def learn(
+        self,
+        content: str | Sequence[Mapping[str, str]],
+        *,
+        created_at: float | None = None,
+        keep_raw: bool = False,
+        candidates: int = 5,
+        metadata: Mapping[str, Any] | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> LearnResult:
+        """Extract facts from a message, transcript or chat (``[{"role", "content"}]``)
+        with the LLM, then reconcile them with what is already known.
+
+        Each new fact is compared with its ``candidates`` most similar active
+        facts in the same scope; one LLM call decides to **add** it, **update**
+        (the new fact supersedes memories that are no longer true — they stay
+        as history, see ``history``) or **skip** it (already known). Two LLM
+        calls per ``learn`` (one if nothing similar is stored yet). With
+        ``keep_raw=True`` the content itself is also stored as an episodic
+        memory linked from its facts (``derived_from``).
+        """
+        if self.llm is None:
+            raise ValueError("learn() needs an LLM: Memory(..., llm=OpenAICompatibleLLM(...) / AnthropicLLM())")
+        scope = self._write_scope({"user_id": user_id, "agent_id": agent_id, "session_id": session_id})
+        owner = self._owner(scope)
+        text = format_content(content, created_at)
+        result = LearnResult(facts=extract_facts(self.llm, text))
+        facts = result.facts
+        vectors = [_as_list(v) for v in self.embedder.embed([f.text for f in facts])] if facts else []
+
+        # candidates: active facts in scope, most similar to any new fact
+        active = self._filter(owner) & F.eq("kind", "fact") & ~F.exists(SUPERSEDED)
+        known: dict[int, str] = {}
+        exact: dict[int, int] = {}  # fact index → existing id with identical text
+        with self._db.read() as rx:
+            for i, (f, v) in enumerate(zip(facts, vectors)):
+                same = rx.find_nodes(active & F.eq("hash", _hash(f.text)))
+                if same:
+                    exact[i] = same[0].id
+                    continue
+                for hit in rx.search(SPACE, v, k=candidates, filter=active):
+                    if hit.node not in known and (n := rx.get_node(hit.node)) is not None:
+                        known[hit.node] = n.props["text"]
+        todo = [i for i in range(len(facts)) if i not in exact]
+        decisions = dict(zip(todo, reconcile(self.llm, [facts[i] for i in todo], list(known.items())))) if todo else {}
+
+        ts = float(created_at) if created_at is not None else time.time()
+        with self._db.write() as tx:
+            episode = None
+            if keep_raw:
+                raw = {"text": format_content(content, None), "metadata": dict(metadata or {})}
+                episode = self._insert(tx, raw, _as_list(self.embedder.embed([raw["text"]])[0]), ts, [], scope)
+                result.episode = self._item(tx.get_node(episode))
+            for i, f in enumerate(facts):
+                if i in exact:
+                    decision_targets, action = (exact[i],), "skip"
+                else:
+                    d = decisions[i]
+                    decision_targets, action = d.replaces, d.action
+                if action == "skip":
+                    for t in decision_targets:
+                        if tx.get_node(t) is not None:
+                            tx.merge_node_props(t, {"updated_at": time.time()})
+                            result.skipped.append(self._item(tx.get_node(t)))
+                    continue
+                row = {"text": f.text, "kind": "fact", "importance": f.importance, "metadata": dict(metadata or {})}
+                # facts are not chained into the session timeline (that is for raw turns)
+                nid = self._insert(tx, row, vectors[i], ts, f.entities, scope, chain=False)
+                if episode is not None:
+                    tx.insert_edge(nid, episode, "derived_from", 1.0)
+                event = "added"
+                for t in decision_targets if action == "update" else ():
+                    old = tx.get_node(t)
+                    if old is None or old.label != MEMORY or old.props.get(SUPERSEDED) is not None:
+                        continue
+                    tx.merge_node_props(t, {SUPERSEDED: nid, "valid_to": ts})
+                    tx.insert_edge(nid, t, "supersedes", 1.0)
+                    result.superseded.append(self._item(tx.get_node(t)))
+                    event = "updated"
+                result.added.append(self._item(tx.get_node(nid), event=event))
+        return result
+
+    def history(self, id: int) -> list[MemoryItem]:
+        """Versions of a fact, oldest first: the memories it (transitively)
+        superseded, itself, and whatever superseded it since."""
+        with self._db.read() as rx:
+            node = rx.get_node(id)
+            if node is None or node.label != MEMORY:
+                raise lm.NotFoundError(f"memory {id} not found")
+            older, frontier, seen = [], [id], {id}
+            while frontier:
+                cur = frontier.pop()
+                for e in rx.edges(cur, "out"):
+                    if e.label == "supersedes" and e.dst not in seen and (n := rx.get_node(e.dst)) is not None:
+                        seen.add(e.dst)
+                        older.append(self._item(n))
+                        frontier.append(e.dst)
+            newer, cur = [], node
+            while (nxt := cur.props.get(SUPERSEDED)) is not None and nxt not in seen:
+                n = rx.get_node(nxt)
+                if n is None:
+                    break
+                seen.add(nxt)
+                newer.append(self._item(n))
+                cur = n
+        older.sort(key=lambda m: (m.created_at, m.id))
+        return [*older, self._item(node), *newer]
 
     @staticmethod
     def _entity_key(owner: Mapping[str, str], name: str) -> str:
@@ -399,11 +531,14 @@ class Memory:
         min_score: float | None = None,
         scoring: str | tuple[float, float, float] = "balanced",
         window: int = 0,
+        include_superseded: bool = False,
         user_id: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
     ) -> list[MemoryItem]:
         """Most relevant memories for ``query``.
+
+        Memories superseded by ``learn`` are hidden unless ``include_superseded``.
 
         ``window=n`` attaches up to ``n`` memories before and after each result
         from the same session (``item.window``) — extra context around a hit
@@ -420,6 +555,8 @@ class Memory:
         """
         scope = self._read_scope({"user_id": user_id, "agent_id": agent_id, "session_id": session_id})
         f = self._filter(scope)
+        if not include_superseded:
+            f = f & ~F.exists(SUPERSEDED)
         if kinds:
             f = f & F.is_in("kind", list(kinds))
         if where is not None:
@@ -536,12 +673,15 @@ class Memory:
         limit: int | None = None,
         kinds: Sequence[str] | None = None,
         newest_first: bool = True,
+        include_superseded: bool = False,
         user_id: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
     ) -> list[MemoryItem]:
         scope = self._read_scope({"user_id": user_id, "agent_id": agent_id, "session_id": session_id})
         f = self._filter(scope)
+        if not include_superseded:
+            f = f & ~F.exists(SUPERSEDED)
         if kinds:
             f = f & F.is_in("kind", list(kinds))
         with self._db.read() as rx:
@@ -602,8 +742,14 @@ class Memory:
             prevs = [e.src for e in edges if e.label == "next" and e.dst == nid]
             nexts = [e.dst for e in edges if e.label == "next" and e.src == nid]
             touched_entities.update(e.dst for e in edges if e.label == "mentions" and e.src == nid)
+            restore = [e.dst for e in edges if e.label == "supersedes" and e.src == nid]
             node = tx.get_node(nid)
             tx.delete_node(nid)
+            # deleting a newer version brings back the versions it replaced
+            for old_id in restore:
+                old = tx.get_node(old_id)
+                if old is not None and old.props.get(SUPERSEDED) == nid:
+                    tx.set_node_props(old_id, {k: v for k, v in old.props.items() if k not in (SUPERSEDED, "valid_to")})
             # keep the session chain connected: prev -next-> next
             for p in prevs:
                 for n in nexts:

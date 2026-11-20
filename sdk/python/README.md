@@ -6,7 +6,7 @@ vector + graph database SDK (which itself never embeds; embedding happens here).
 
 ```bash
 pip install 'linkingmem-agent[local]'     # + local SentenceTransformers embedder
-# or: pip install 'linkingmem-agent[openai]' / '[voyage]' / bring your own embedder
+# or: pip install 'linkingmem-agent[openai]' / '[voyage]' / '[anthropic]' / bring your own embedder
 ```
 
 ```python
@@ -32,6 +32,34 @@ mem.forget(older_than=90 * 24 * 3600)               # TTL cleanup in scope
 | **Dedup** | Default `dedup="exact"`: identical text (after case / whitespace / Unicode normalisation) in the same scope is merged instead of stored twice (`item.event == "duplicate"`). `dedup="semantic"` also merges at cosine ≥ `dedup_threshold` — **use with care**: embeddings score "likes" vs "dislikes" or "June" vs "July" at 0.95–0.99, so semantic merging can drop real facts. `dedup="off"` always stores. |
 | **Graph** | `entities=[...]` (or an `extractor=` function) links memories to shared entity nodes. `recall(hops=1)` follows these links, so related memories surface even when their wording differs (`item.via_graph`); use `seed_k < k` to leave room for them. Memories in one session are chained in time order; `recall(expand=["session"])` follows that chain to neighbouring memories. |
 | **Ranking** | hybrid relevance (similarity + graph proximity + entity degree) + `recency_weight`·recency (half-life `recency_half_life`, default 30 days) + `importance_weight`·importance. |
+
+## Learning facts with an LLM
+
+`remember` stores what you give it. `learn` lets an LLM decide what is worth keeping:
+
+```python
+from linkingmem_agent import Memory, OpenAICompatibleLLM, AnthropicLLM
+
+mem = Memory("agent.lmem", user_id="u1", llm=AnthropicLLM())   # or OpenAICompatibleLLM("model", base_url=...)
+
+mem.learn([{"role": "user", "content": "I live in Hanoi and I'm allergic to peanuts"}])
+r = mem.learn("Update: I moved to Da Nang last week")
+r.added        # [MemoryItem("User moved to Da Nang ...", event="updated")]
+r.superseded   # [MemoryItem("User lives in Hanoi")] (hidden from recall, kept as history)
+
+mem.recall("where does the user live?")            # → Da Nang only
+mem.history(r.added[0].id)                         # → [Hanoi, Da Nang]
+mem.recall("...", include_superseded=True)         # old versions too
+```
+
+Each `learn` call makes two LLM requests: one to **extract** self-contained facts (names
+instead of pronouns, relative dates made absolute) and one to **reconcile** them with the
+most similar facts already stored, deciding whether each fact should be **add**ed,
+**update**d (it supersedes facts that are no longer true) or **skip**ped (it is already
+known). The model only sees numbered candidates in the same scope, so it can't touch
+other memories or other users. Deleting the newer version restores the old one.
+`keep_raw=True` also stores the original text as an episodic memory linked from its
+facts. Recall itself never calls the LLM.
 
 ## Embedders
 

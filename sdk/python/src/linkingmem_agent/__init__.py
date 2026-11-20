@@ -6,6 +6,8 @@ Built on the `linkingmem` database SDK (vector + graph, no server).
     >>> mem = Memory("agent.lmem", user_id="u1")          # local embedder: pip install 'linkingmem-agent[local]'
     >>> mem.remember("User prefers black coffee", entities=["coffee"])
     >>> mem.recall("what does the user drink?")
+
+With an LLM, ``mem.learn(chat)`` extracts facts and supersedes outdated ones.
 """
 
 from .embedders import (
@@ -16,6 +18,8 @@ from .embedders import (
     VoyageEmbedder,
     default_embedder,
 )
+from .learning import Fact, LearnResult
+from .llms import LLM, AnthropicLLM, FunctionLLM, OpenAICompatibleLLM
 from .memory import EmbedderMismatchError, Memory, MemoryItem
 
 __version__ = "0.1.0"
@@ -30,5 +34,11 @@ __all__ = [
     "OpenAIEmbedder",
     "VoyageEmbedder",
     "default_embedder",
+    "LLM",
+    "FunctionLLM",
+    "OpenAICompatibleLLM",
+    "AnthropicLLM",
+    "Fact",
+    "LearnResult",
     "__version__",
 ]
