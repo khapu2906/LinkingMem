@@ -211,7 +211,7 @@ mem.consolidate(scope={"user_id": "u1"})
 | **4b — Eval baseline** | LoCoMo / LongMemEval harness (needs an LLM for answering + judging). | Baseline numbers in benchmark.md. |
 | **5 — Agent lifecycle** | LLM extraction, consolidation, decay, conflict update. | Eval improves over Phase 4b baseline. |
 | **6 — Server port** | `linkingmem-server` on core; v1 `core/` retired. | v1 integration tests pass against new server. |
-| **7 — Node.js** | SDK 1 `linkingmem` via napi-rs (prebuilt binaries), then SDK 2 `@linkingmem/agent` in TypeScript. | Same test matrix as Python. |
+| **7 — Node.js** 🚧 | SDK 1 `linkingmem` via napi-rs ✅ (local build only — prebuilt binaries per-platform are a follow-up), then SDK 2 `@linkingmem/agent` in TypeScript. | Same test matrix as Python (SDK 1 done; SDK 2 not started). |
 | **8 — C ABI** | `linkingmem-capi` for Go / Swift / Java. | |
 
 ### Phase 1 notes (shipped)
@@ -325,6 +325,44 @@ mem.consolidate(scope={"user_id": "u1"})
   version un-supersedes the old one.
 - `keep_raw=True` stores the content as an episodic memory linked by `fact -derived_from-> episode`.
 - Still open: `consolidate()` (merge or summarise clusters of facts), importance decay.
+
+### Phase 7 notes (in progress — SDK 1 only)
+
+- `crates/linkingmem-node` (napi-rs 3.16, package `linkingmem` on npm). Same shape as
+  `linkingmem-py`: `Database`, `ReadTransaction`/`WriteTransaction`, `Filter`,
+  plus plain `JsNode`/`JsEdge`/`JsHit`/`JsVisit`/`JsScored`/`JsSpace` objects — but
+  idiomatic JS instead of a 1:1 port:
+  - `new Database(path, options?)` (not a Python-style `open()`), synchronous methods
+    (like `better-sqlite3`); no implicit commit/rollback on drop — call one explicitly.
+  - Every id / weight / score crosses the boundary as a plain `number` (safe integer,
+    exact to 2^53-1); node/edge props are a `Json` TS union (`null | boolean | number |
+    string | Json[] | {[key: string]: Json}`) — **raw bytes are not supported as a prop
+    value** in this binding (no JSON equivalent), unlike the Python binding.
+  - Vectors accept `number[] | Float32Array | Float64Array` (an `Either3`); napi-rs
+    camelCases Rust `snake_case` names for JS automatically (`get_node` → `getNode`).
+  - `#[napi(factory)]` / `#[napi(constructor)]` methods must return `Self` or a bare
+    `Result<Self>` — a **type alias** for `Result` breaks napi-derive's codegen (it
+    inspects the written token, not the resolved type), so the crate imports `napi::Result`
+    un-aliased. The same applies to parameter types: a private `type VectorArg = Either3<...>`
+    alias produced an unresolved `VectorArg` reference in the generated `.d.ts` — the
+    `Either*` union must be spelled out at every `#[napi]`-attributed signature (a
+    non-`#[napi]` helper fn can still use the alias internally).
+  - The dynamic `Json` type is a hand-written wrapper around `serde_json::Value`
+    (`napi`'s `serde-json` feature) rather than `napi::bindgen_prelude::Object` — this
+    keeps prop/filter-value conversion in plain Rust instead of per-key `Object::get`
+    calls, with one cost: `.d.ts` typegen doesn't call `TypeName::type_name()` for a
+    custom type, it emits the literal Rust type name as a TS reference, so the `Json`
+    union itself has to be injected via the `napi.dtsHeader` key in `package.json`.
+  - `npm run build` runs `napi build --platform --release`, producing `index.js` +
+    `index.d.ts` + a platform-named `.node` (only the local platform is built — CI
+    builds macOS + Linux; prebuilt binaries for every target plus `optionalDependencies`
+    publishing is a follow-up, same gap as documented for `linkingmem-py`'s wheels).
+  - `test/*.test.js` (Node's built-in `node:test`) exercises the compiled addon
+    end-to-end: graph CRUD, filtered + hybrid search, `Filter` combinators, error
+    tagging (`[NotFoundError]` / `[TransactionClosedError]` prefixes on the thrown
+    `Error.message`, since napi's `Status` enum isn't user-extensible), and reopen
+    persistence.
+  - Not started: SDK 2 (`@linkingmem/agent` in TypeScript).
 
 ## 6. Open questions
 

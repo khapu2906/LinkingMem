@@ -1,0 +1,36 @@
+{
+  "name": "linkingmem",
+  "version": "0.1.0",
+  "description": "Embedded vector + graph database — \"SQLite for vector + graph\". Single file, ACID transactions, no server.",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "napi": {
+    "binaryName": "linkingmem",
+    "packageName": "linkingmem",
+    "dtsHeader": "/** Any JS value usable as a prop or filter value: null / boolean / number / string / array / plain object. */\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n",
+    "targets": [
+      "x86_64-apple-darwin",
+      "aarch64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "SEE LICENSE IN ../../License.md",
+  "repository": "https://github.com/khapu2906/ai-graph-engine",
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1"
+  },
+  "engines": {
+    "node": ">= 12"
+  }
+}

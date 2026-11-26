@@ -92,6 +92,28 @@ jobs:
           maturin develop --release
           pytest -q
 
+  node-binding:
+    name: Node.js binding (linkingmem)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and test
+        working-directory: crates/linkingmem-node
+        run: |
+          npm install
+          npm run build
+          npm test
+
   agent-sdk:
     name: Agent SDK (linkingmem-agent)
     runs-on: ubuntu-latest
